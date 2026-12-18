@@ -251,8 +251,10 @@ export class ClimbScene {
   suggestion() {
     if (this.stage !== 'climb' || this.busy) return null;
     if (this.standing) { const st = this.startHolds('pink'); return { limb: 'LH', hold: st[0] }; }
+    if (this._sug && this._sug.L === this.L) return this._sug.v;
     const m = bestHand(this.holds, this.L, this.route);
-    return m ? { limb: m.limb, hold: m.hold } : null;
+    this._sug = { L: this.L, v: m ? { limb: m.limb, hold: m.hold } : null };
+    return this._sug.v;
   }
 
   // ================= autoplay (video) =================
@@ -354,18 +356,25 @@ export class ClimbScene {
   draw() {
     const g = this.ctx, W = this.W, H = this.H, s = this.s;
     g.setTransform(1, 0, 0, 1, 0, 0);
-    this.drawGym(g);
-    g.save(); g.translate(W / 2, H / 2 + this.cam.y * s); g.scale(s, -s);
-    this.drawWall(g);
-    this.drawHolds(g);
-    this.drawNotes(g);
-    g.restore();
-    this.drawRouteTags(g);
+    // while the chalk bag fills the screen nothing behind it is visible
+    const hidden = this.stage === 'bag' && this.bag.cover <= 0;
+    if (!hidden) {
+      this.drawGym(g);
+      this.drawWallCached(g);
+      g.save(); g.translate(W / 2, H / 2 + this.cam.y * s); g.scale(s, -s);
+      this.drawLights(g);
+      this.drawHoldsLive(g);
+      this.drawNotes(g);
+      g.restore();
+      this.drawRouteTags(g);
+    }
+    if (!hidden) {
     g.save(); g.translate(W / 2, H / 2 + this.cam.y * s); g.scale(s, -s);
     this.drawClimber(g, true);
     this.drawClimber(g, false);
     this.drawParts(g, false);
     g.restore();
+    }
     this.drawTags(g);
     this.drawSay(g);
     this.drawHint(g);
@@ -376,21 +385,60 @@ export class ClimbScene {
   }
   drawGym(g) {
     const W = this.W, H = this.H, s = this.s;
-    const grd = g.createLinearGradient(0, 0, 0, H); grd.addColorStop(0, '#e9e6f1'); grd.addColorStop(1, '#d9d4e6');
-    g.fillStyle = grd; g.fillRect(0, 0, W, H);
-    // tall night windows behind the wall
-    const par = 0.4, oy = this.cam.y * s * par;
+    if (!this._bg || this._bg.W !== W || this._bg.H !== H) {
+      const bg = document.createElement('canvas'); bg.width = W; bg.height = H;
+      const b = bg.getContext('2d'), grd = b.createLinearGradient(0, 0, 0, H); grd.addColorStop(0, '#e9e6f1'); grd.addColorStop(1, '#d9d4e6');
+      b.fillStyle = grd; b.fillRect(0, 0, W, H);
+      const tile = document.createElement('canvas'); tile.width = W; tile.height = Math.ceil(900 * s);
+      const t = tile.getContext('2d'), w = 220 * s, h = 820 * s, y = 6 * s;
+      for (let i = -3; i <= 3; i++) {
+        const x = W / 2 + i * 360 * s;
+        t.fillStyle = '#2b3266'; roundRect(t, x - w / 2, y, w, h, 110 * s); t.fill();
+        t.strokeStyle = '#f4f1ea'; t.lineWidth = 12 * s; roundRect(t, x - w / 2, y, w, h, 110 * s); t.stroke();
+        t.beginPath(); t.moveTo(x, y); t.lineTo(x, y + h); t.moveTo(x - w / 2, y + h * 0.45); t.lineTo(x + w / 2, y + h * 0.45); t.lineWidth = 8 * s; t.stroke();
+      }
+      this._bg = { W, H, bg, tile };
+    }
+    g.drawImage(this._bg.bg, 0, 0);
+    const par = 0.4, oy = this.cam.y * s * par, top = Math.round(H * 0.08 - oy % (900 * s) - 6 * s);
+    for (let j = -1; j <= 2; j++) g.drawImage(this._bg.tile, 0, top + Math.round(j * 900 * s));
+    // falling snow in the windows, one path for all of it
+    g.fillStyle = 'rgba(255,255,255,0.8)'; g.beginPath();
+    const r = 3 * s, w = 220 * s, h = 820 * s;
     for (let i = -3; i <= 3; i++) {
-      const x = W / 2 + i * 360 * s, w = 220 * s, top = H * 0.08 - oy % (900 * s), h = 820 * s;
+      const x = W / 2 + i * 360 * s; if (x + w / 2 < 0 || x - w / 2 > W) continue;
       for (let j = -1; j <= 2; j++) {
-        const y = top + j * 900 * s;
-        g.fillStyle = '#2b3266'; roundRect(g, x - w / 2, y, w, h, 110 * s); g.fill();
-        g.fillStyle = 'rgba(255,255,255,0.8)';
-        for (let k = 0; k < 14; k++) { const fx = x - w / 2 + ((k * 73 + i * 31) % 200) * s, fy = y + (((k * 137 + this.time * 40 + j * 50) % 800)) * s; if (fy > y + 10 && fy < y + h - 10) { g.beginPath(); g.arc(fx, fy, 3 * s, 0, 7); g.fill(); } }
-        g.strokeStyle = '#f4f1ea'; g.lineWidth = 12 * s; roundRect(g, x - w / 2, y, w, h, 110 * s); g.stroke();
-        g.beginPath(); g.moveTo(x, y); g.lineTo(x, y + h); g.moveTo(x - w / 2, y + h * 0.45); g.lineTo(x + w / 2, y + h * 0.45); g.lineWidth = 8 * s; g.stroke();
+        const y = top + 6 * s + j * 900 * s; if (y > H || y + h < 0) continue;
+        for (let k = 0; k < 14; k++) { const fx = x - w / 2 + ((k * 73 + i * 31) % 200) * s, fy = y + (((k * 137 + this.time * 40 + j * 50) % 800)) * s; if (fy > y + 10 && fy < y + h - 10 && fy > -r && fy < H + r) { g.moveTo(fx + r, fy); g.arc(fx, fy, r, 0, 7); } }
       }
     }
+    g.fill();
+  }
+  // The wall and its holds don't move, so they are drawn once into horizontal strips (screen-sized, cached) and
+  // blitted each frame. Strips are rebuilt on resize and when a route is picked (other colours dim).
+  drawWallCached(g) {
+    const W = this.W, H = this.H, s = this.s;
+    const P = Math.max(64, Math.ceil(320 * s)), SH = P / s; // strip height in px / world units
+    const key = `${W}x${H}:${s}:${this.route || ''}`;
+    if (!this._strips || this._strips.key !== key) this._strips = { key, map: new Map() };
+    const map = this._strips.map, base = H / 2 + this.cam.y * s;
+    const k0 = Math.floor((this.cam.y - H / 2 / s) / SH) - 1, k1 = Math.floor((this.cam.y + H / 2 / s) / SH);
+    for (let k = Math.max(k0, -1); k <= Math.min(k1, Math.ceil(STAR.y / SH)); k++) {
+      let c = map.get(k);
+      if (!c) {
+        c = document.createElement('canvas'); c.width = W; c.height = P;
+        const t = c.getContext('2d');
+        t.translate(W / 2, (k + 1) * P); t.scale(s, -s);
+        this.clipY = [k * SH - 120, (k + 1) * SH + 120];
+        this.drawWall(t); this.drawHolds(t);
+        this.clipY = null;
+        map.set(k, c);
+      }
+      c._used = this.time;
+      g.drawImage(c, 0, Math.round(base - (k + 1) * P));
+    }
+    // keep only what's on screen and a little around it
+    if (map.size > (k1 - k0) + 4) for (const [k, c] of map) if (k < k0 - 1 || k > k1 + 1) map.delete(k);
   }
   drawWall(g) {
     g.fillStyle = '#3b3f8f'; roundRect(g, -760, -60, 1520, 110, 18); g.fill();
@@ -398,11 +446,12 @@ export class ClimbScene {
     // the base of the tree: a big wrapped present (the start zone)
     g.fillStyle = '#d9473e'; g.fillRect(-TRUNK.w, 0, TRUNK.w * 2, TRUNK.y1);
     g.fillStyle = 'rgba(255,255,255,0.16)'; for (let x = -TRUNK.w; x < TRUNK.w; x += 80) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x + 40, 0); g.lineTo(x + 40 + 60, TRUNK.y1); g.lineTo(x + 60, TRUNK.y1); g.closePath(); g.fill(); }
-    g.fillStyle = 'rgba(0,0,0,0.14)'; for (let y = 25; y < TRUNK.y1; y += 50) for (let x = -TRUNK.w + 25; x < TRUNK.w; x += 50) { g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill(); }
+    g.fillStyle = 'rgba(0,0,0,0.14)'; g.beginPath(); for (let y = 25; y < TRUNK.y1; y += 50) for (let x = -TRUNK.w + 25; x < TRUNK.w; x += 50) { g.moveTo(x + 3, y); g.arc(x, y, 3, 0, 7); } g.fill();
     g.fillStyle = '#f6b931'; g.fillRect(-TRUNK.w, TRUNK.y1 * 0.42, TRUNK.w * 2, 34);
     g.strokeStyle = INK; g.lineWidth = 4; g.strokeRect(-TRUNK.w, TRUNK.y1 * 0.42, TRUNK.w * 2, 34);
     g.lineWidth = 6; g.strokeRect(-TRUNK.w, 0, TRUNK.w * 2, TRUNK.y1);
     TIERS.forEach((tr, i) => {
+      if (!this.inClip(tr.y0, 0, tr.y1)) return;
       g.beginPath(); g.moveTo(-tr.w0, tr.y0); g.lineTo(tr.w0, tr.y0); g.lineTo(tr.w1, tr.y1); g.lineTo(-tr.w1, tr.y1); g.closePath();
       g.fillStyle = ['#2c9a5a', '#2a9154', '#28894f', '#26804a'][i]; g.fill();
       g.save(); g.clip();
@@ -410,7 +459,9 @@ export class ClimbScene {
       for (let x = -600; x <= 600; x += 200) { g.beginPath(); g.moveTo(x, tr.y0); g.lineTo(x, tr.y1); g.stroke(); }
       for (let y = tr.y0; y <= tr.y1; y += 200) { g.beginPath(); g.moveTo(-600, y); g.lineTo(600, y); g.stroke(); }
       g.fillStyle = 'rgba(0,0,0,0.18)';
-      for (let y = tr.y0 + 25; y < tr.y1; y += 50) for (let x = -575; x < 600; x += 50) { g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill(); }
+      g.beginPath();
+      for (let y = tr.y0 + 25; y < tr.y1; y += 50) { if (!this.inClip(y, 10)) continue; for (let x = -575; x < 600; x += 50) { g.moveTo(x + 3, y); g.arc(x, y, 3, 0, 7); } }
+      g.fill();
       g.fillStyle = '#f7f7fb'; g.beginPath(); g.moveTo(-tr.w0 - 10, tr.y0 - 5);
       for (let k = 0; k <= 12; k++) { const x = lerp(-tr.w0, tr.w0, k / 12); g.lineTo(x, tr.y0 + 18 + (k % 2) * 16); }
       g.lineTo(tr.w0 + 10, tr.y0 - 5); g.closePath(); g.fill();
@@ -419,14 +470,19 @@ export class ClimbScene {
       g.strokeStyle = INK; g.lineWidth = 7; g.stroke();
     });
     for (const v of this.volumes) {
+      if (!this.inClip(v.y, v.s + 10)) continue;
       g.save(); g.translate(v.x, v.y); g.rotate(v.rot);
       g.beginPath(); g.moveTo(0, v.s); g.lineTo(v.s * 0.9, -v.s * 0.5); g.lineTo(-v.s * 0.9, -v.s * 0.5); g.closePath();
       g.fillStyle = v.col; g.fill(); g.strokeStyle = INK; g.lineWidth = 5; g.stroke();
       g.beginPath(); g.moveTo(0, v.s); g.lineTo(0, -v.s * 0.1); g.lineTo(v.s * 0.9, -v.s * 0.5); g.moveTo(0, -v.s * 0.1); g.lineTo(-v.s * 0.9, -v.s * 0.5); g.strokeStyle = 'rgba(0,0,0,0.2)'; g.lineWidth = 3; g.stroke();
       g.restore();
     }
-    const glowK = this.treeGlow || 0;
+  }
+  inClip(y, pad = 0, y1 = y) { const c = this.clipY; return !c || (y1 + pad >= c[0] && y - pad <= c[1]); }
+  drawLights(g) {
+    const glowK = this.treeGlow || 0, lo = this.cam.y - this.H / 2 / this.s - 40, hi = this.cam.y + this.H / 2 / this.s + 40;
     for (const L of this.lights) {
+      if (L.y < lo || L.y > hi) continue;
       const on = this.fx.lights ? Math.max(0.35, glowK > L.d ? 1 : 0) : (glowK > L.d ? 1 : 0.12);
       const tw = 0.75 + 0.25 * Math.sin(this.time * 4 + L.x * 0.05 + L.y * 0.03);
       if (on > 0.3) { g.fillStyle = L.c; g.globalAlpha = 0.25 * on * tw; g.beginPath(); g.arc(L.x, L.y, 22, 0, 7); g.fill(); g.globalAlpha = 1; }
@@ -435,12 +491,11 @@ export class ClimbScene {
     }
   }
   drawHolds(g) {
-    const dragging = this.drag && this.drag.moved && this.drag.limb;
     g.globalAlpha = this.route ? 0.55 : 0.9;
-    for (const h of this.deco) drawHold(g, h);
+    for (const h of this.deco) if (this.inClip(h.y, 40)) drawHold(g, h);
     g.globalAlpha = 1;
     for (const h of this.routeHolds) {
-      if (h.top) { this.drawStar(g, h); continue; }
+      if (h.top || !this.inClip(h.y, 80)) continue;
       const mine = !this.route || h.route === this.route;
       g.globalAlpha = mine ? 1 : 0.6;
       drawHold(g, h);
@@ -448,11 +503,19 @@ export class ClimbScene {
       g.save(); g.translate(h.x - h.size - 8, h.y - h.size * 0.6); g.rotate(-0.4); g.fillStyle = h.col; g.fillRect(-10, -4, 20, 8); g.restore();
       if (h.start) { g.save(); g.translate(h.x, h.y - 46); g.scale(1, -1); g.fillStyle = h.col; roundRect(g, -30, -11, 60, 22, 5); g.fill(); g.strokeStyle = INK; g.lineWidth = 2.5; g.stroke(); g.fillStyle = '#fff'; g.font = `800 14px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('START', 0, 1); g.restore(); }
       g.globalAlpha = 1;
-      if (dragging) {
-        const ok = this.standing ? h.start && this.drag.limb[1] === 'H' : allowed(this.drag.limb, h, this.route);
-        if (ok) { g.strokeStyle = `rgba(255,255,255,${0.55 + 0.35 * Math.sin(this.time * 6)})`; g.lineWidth = 5; g.beginPath(); g.arc(h.x, h.y, h.size + 14, 0, 7); g.stroke(); }
-      }
     }
+  }
+  drawHoldsLive(g) {
+    this.drawStar(g, this.star);
+    const dragging = this.drag && this.drag.moved && this.drag.limb;
+    if (!dragging) return;
+    g.strokeStyle = `rgba(255,255,255,${0.55 + 0.35 * Math.sin(this.time * 6)})`; g.lineWidth = 5; g.beginPath();
+    for (const h of this.routeHolds) {
+      if (h.top) continue;
+      const ok = this.standing ? h.start && this.drag.limb[1] === 'H' : allowed(this.drag.limb, h, this.route);
+      if (ok) { g.moveTo(h.x + h.size + 14, h.y); g.arc(h.x, h.y, h.size + 14, 0, 7); }
+    }
+    g.stroke();
   }
   drawStar(g, h) {
     const glow = (this.treeGlow || 0), pulse = 0.5 + 0.5 * Math.sin(this.time * 3);
@@ -731,7 +794,13 @@ function ik(a, b, l1, l2, dir) {
 function roundRect(g, x, y, w, h, r) { r = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2); g.beginPath(); g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r); g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath(); }
 function starPath(g, x, y, R, r, n) { g.beginPath(); for (let i = 0; i < n * 2; i++) { const a = Math.PI / 2 + i * Math.PI / n, rr = i % 2 ? r : R; g.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); } g.closePath(); }
 function wrap(g, text, maxW) { const out = []; let line = ''; for (const w of String(text).split(/\s+/)) { const t = line ? line + ' ' + w : w; if (g.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t; } if (line) out.push(line); return out.slice(0, 5); }
-function fitLine(g, text, x, y, maxW, align = 'left') { const m = /(\d+)px/.exec(g.font); let size = m ? +m[1] : 20; while (g.measureText(text).width > maxW && size > 9) { size -= 1; g.font = g.font.replace(/\d+(\.\d+)?px/, size + 'px'); } g.textAlign = align; g.fillText(text, x, y); }
+// shrink the font (once, proportionally) so the text fits in maxW
+function fitLine(g, text, x, y, maxW, align = 'left') {
+  g.textAlign = align;
+  const w = g.measureText(text).width;
+  if (w > maxW) { const m = /(\d+(?:\.\d+)?)px/.exec(g.font); if (m) g.font = g.font.replace(m[0], Math.max(9, +m[1] * maxW / w * 0.98).toFixed(1) + 'px'); }
+  g.fillText(text, x, y);
+}
 function drawHold(g, h) {
   g.save(); g.translate(h.x, h.y); g.rotate(h.rot || 0); const s = h.size || 24;
   g.fillStyle = h.col; g.strokeStyle = INK; g.lineWidth = 4;
