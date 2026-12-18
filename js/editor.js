@@ -1,5 +1,6 @@
 // Card maker: one page. Left: set the route. Right: the real wall, climbable.
-import { defaultCard, normalizeCard, encodeCard, TOPS, HATS, SKINS, GRADES, MIN_NOTES, MAX_NOTES } from './data.js';
+import { defaultCard, normalizeCard, encodeCard, TOPS, HATS, SKINS, MIN_NOTES, MAX_NOTES } from './data.js';
+import { ROUTES } from './wall.js';
 import { musicBox } from './music.js';
 import { bindInput, makeScene, soundButton, escapeHTML } from './viewer.js';
 import { recordCard, recordingSupported } from './recorder.js';
@@ -13,7 +14,7 @@ export async function startEditor(app) {
   app.innerHTML = `
   <div class="cx">
     <header class="top">
-      <div class="brand"><span class="logo">🧗</span><b>Top Out for Christmas</b><span class="sub">a climbing card they get to climb</span></div>
+      <div class="brand"><span class="logo">🧗</span><b>Top Out for Christmas</b><span class="sub">a Christmas card they get to climb</span></div>
       <button class="btn ghost small" data-act="new">↺ Start over</button>
     </header>
     <main class="cx-main">
@@ -49,11 +50,10 @@ export async function startEditor(app) {
         <h4>Beanie</h4>${swatches('hat', HATS, card.hat)}
         <h4>Skin</h4>${swatches('skin', SKINS, card.skin)}
       </section>
-      <section class="sec"><h3><i style="--c:#f6b931"></i>The route</h3>
-        <label class="field"><span>Route name</span><input data-f="route" maxlength="28" value="${attr(card.route)}"></label>
-        <h4>Grade</h4><div class="chips">${GRADES.map(g => `<button class="chip ${g === card.grade ? 'on' : ''}" data-grade="${g}">${g}</button>`).join('')}</div>
+      <section class="sec"><h3><i style="--c:#f6b931"></i>Name the routes <small>three colours, easy to hard</small></h3>
+        ${ROUTES.map((R, i) => `<label class="field route-f"><span><b class="rt" style="--c:${R.col}">${R.grade}</b> ${R.id[0].toUpperCase() + R.id.slice(1)} route</span><input data-route="${i}" maxlength="28" value="${attr(card.routes[i])}"></label>`).join('')}
       </section>
-      <section class="sec"><h3><i style="--c:#7a4fd6"></i>Notes on the holds <small>one pops up at each ornament</small></h3>
+      <section class="sec"><h3><i style="--c:#7a4fd6"></i>Notes on the holds <small>they pop out of ornaments on the way up</small></h3>
         <div class="notes">${card.notes.map((n, i) => `<div class="note-row"><span class="dot" style="--c:${['#e8433a', '#f6b931', '#3b7ae0', '#9bd14a', '#f26aa3', '#7a4fd6'][i]}"></span>
           <input data-note="${i}" maxlength="70" placeholder="${attr(IDEAS[i % IDEAS.length])}" value="${attr(n)}">
           ${card.notes.length > MIN_NOTES ? `<button class="x" data-rm="${i}" title="Remove">✕</button>` : ''}</div>`).join('')}</div>
@@ -67,7 +67,7 @@ export async function startEditor(app) {
         <div class="linkbox hidden" id="linkbox"><input readonly id="linkInput"><a class="btn small" id="linkOpen" target="_blank" rel="noopener">Open</a></div>
         <div class="vid-row"><div class="chips"><button class="chip on" data-asp="portrait">9:16</button><button class="chip" data-asp="landscape">16:9</button></div>
           <button class="btn" data-act="video">🎬 Export video</button></div>
-        <p class="note">The video climbs the whole route by itself: the chalk bag, every note, the slip, the dyno and the top out.</p>
+        <p class="note">The video climbs the pink route by itself: the chalk bag, every note and the top out.</p>
         <a class="btn kofi wide" href="${KOFI}" target="_blank" rel="noopener">☕ Buy me a coffee</a>
       </section>`;
   }
@@ -75,7 +75,7 @@ export async function startEditor(app) {
   const P = $('#panel');
   P.addEventListener('input', e => {
     const d = e.target.dataset;
-    if (d.f) card[d.f] = e.target.value; else if (d.note != null) card.notes[+d.note] = e.target.value; else return;
+    if (d.f) card[d.f] = e.target.value; else if (d.note != null) card.notes[+d.note] = e.target.value; else if (d.route != null) card.routes[+d.route] = e.target.value; else return;
     changed();
   });
   P.addEventListener('click', e => {
@@ -83,7 +83,6 @@ export async function startEditor(app) {
     if (d.top) { card.top = d.top; mark(b); changed(); }
     else if (d.hat) { card.hat = d.hat; mark(b); changed(); }
     else if (d.skin) { card.skin = d.skin; mark(b); changed(); }
-    else if (d.grade) { card.grade = d.grade; mark(b); changed(); }
     else if (d.rm != null) { card.notes.splice(+d.rm, 1); render(); changed(); }
     else if (d.act === 'addnote') { card.notes.push(''); render(); changed(); P.querySelector(`[data-note="${card.notes.length - 1}"]`)?.focus(); }
     else if (d.asp) mark(b);

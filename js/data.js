@@ -11,7 +11,7 @@ export function defaultCard() {
     v: 1,
     to: '', from: '',
     top: 'red', hat: 'green', skin: 's1',
-    route: 'Jingle Crimps', grade: 'V3',
+    routes: ['Jingle Crimps', 'Candy Cane Arête', 'Mistletoe Mantle'],
     notes: [
       'Remember our first V3 together? 💪',
       'Thanks for every spot and every catch',
@@ -30,7 +30,7 @@ export function normalizeCard(c) {
     v: 1,
     to: s(c.to, 24, ''), from: s(c.from, 24, ''),
     top: TOPS[c.top] ? c.top : d.top, hat: HATS[c.hat] ? c.hat : d.hat, skin: SKINS[c.skin] ? c.skin : d.skin,
-    route: s(c.route, 28, d.route), grade: GRADES.includes(c.grade) ? c.grade : d.grade,
+    routes: [0, 1, 2].map(i => s(Array.isArray(c.routes) ? c.routes[i] : (i === 0 ? c.route : undefined), 28, d.routes[i]) || d.routes[i]),
     notes: Array.isArray(c.notes) ? c.notes.slice(0, MAX_NOTES).map(n => s(n, 70, '')) : d.notes,
     msg: s(c.msg, 260, d.msg),
   };

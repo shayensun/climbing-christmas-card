@@ -3,8 +3,15 @@ import { ClimbScene } from './climb.js';
 import { musicBox } from './music.js';
 
 export function bindInput(scene, el) {
-  el.addEventListener('pointerdown', e => { musicBox.ensure(); scene.pointerDown(e.clientX, e.clientY); el.setPointerCapture?.(e.pointerId); e.preventDefault(); });
-  el.addEventListener('pointerup', () => scene.pointerUp());
+  const skip = e => e.target.closest && e.target.closest('button, a, input, textarea');
+  el.addEventListener('pointerdown', e => {
+    if (skip(e)) return;
+    musicBox.ensure(); scene.pointerDown(e.clientX, e.clientY);
+    try { el.setPointerCapture(e.pointerId); } catch { }
+    e.preventDefault();
+  });
+  el.addEventListener('pointermove', e => { if (!skip(e)) scene.pointerMove(e.clientX, e.clientY); });
+  el.addEventListener('pointerup', e => { if (!skip(e)) scene.pointerUp(e.clientX, e.clientY); });
   el.addEventListener('pointercancel', () => scene.pointerUp());
   el.style.touchAction = 'none';
 }

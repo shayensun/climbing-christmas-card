@@ -1,43 +1,32 @@
 // "Top Out for Christmas" — a climbing wall shaped like a Christmas tree, drawn on a 2D canvas.
-// Dip into the chalk bag, then tap the glowing holds to climb. Ornament holds carry your notes;
-// there's a slip, a dyno, and a star to top out on.
+// Dip into the chalk bag, then climb: drag a hand (or a foot) onto a hold of your route's colour,
+// or just tap a hold. Three routes, easy to hard, all finish on the star — match it with both hands.
 import { TOPS, HATS, SKINS } from './data.js';
+import {
+  TIERS, TRUNK, STAR, GROUND, ROUTES, BODY, halfWidth, buildWall, solveBody, tryMove, moveHand, bestHand, solveHands,
+  allowed, clamp, lerp, dist, rng,
+} from './wall.js';
 
-// ---------- small helpers ----------
-const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const clamp01 = v => clamp(v, 0, 1);
-const lerp = (a, b, t) => a + (b - a) * t;
 const eio = t => t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 const eout = t => 1 - Math.pow(1 - t, 3);
 const back = (t, c = 1.7) => 1 + (c + 1) * Math.pow(t - 1, 3) + c * Math.pow(t - 1, 2);
-const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-function rng(seed) { let s = seed >>> 0 || 1; return () => (s = (s * 1664525 + 1013904223) >>> 0) / 4294967296; }
 const FONT = '"Rubik", "Fredoka", system-ui, sans-serif';
 const MARKER = '"Permanent Marker", "Rubik", cursive';
 const INK = '#23202b';
 const HOLD_COLS = ['#f26aa3', '#f6b931', '#18a89b', '#7a4fd6', '#ff8a3d', '#3b7ae0', '#9bd14a', '#e8433a'];
-const ROUTE_COL = '#ff5fa2';
-
-// ---------- the wall: a tree made of plywood panels ----------
-const TIERS = [ // y0..y1 (world units, y up), half-widths at bottom/top
-  { y0: 230, y1: 900, w0: 520, w1: 300 },
-  { y0: 760, y1: 1420, w0: 430, w1: 220 },
-  { y0: 1280, y1: 1900, w0: 330, w1: 140 },
-  { y0: 1760, y1: 2300, w0: 230, w1: 18 },
-];
-const CX = 0, TRUNK = { w: 150, y1: 300 }, STAR = { x: 0, y: 2360 }, TOP_Y = 2300;
-function halfWidth(y) {
-  let w = y < TRUNK.y1 && y > 0 ? TRUNK.w : 0;
-  for (const t of TIERS) if (y >= t.y0 && y <= t.y1) w = Math.max(w, lerp(t.w0, t.w1, (y - t.y0) / (t.y1 - t.y0)));
-  return w;
-}
-const ROUTE_N = 9, Y0 = 380, DY = 205;
+const LIMBS = ['LH', 'RH', 'LF', 'RF'];
+const NOTE_COLS = ['#e8433a', '#f6b931', '#3b7ae0', '#9bd14a', '#f26aa3', '#7a4fd6'];
+const COL_NAME = { pink: 'pink', yellow: 'yellow', teal: 'teal' };
 
 export class ClimbScene {
   constructor(canvas, { sfx = () => { }, onStage = () => { }, mode = 'viewer' } = {}) {
     this.canvas = canvas; this.ctx = canvas.getContext('2d');
     this.sfx = sfx; this.onStage = onStage; this.mode = mode;
-    this.time = 0; this.maxDt = 0.05; this.tweens = []; this.waits = []; this.parts = []; this.fx = { snow: true, lights: true };
+    this.time = 0; this.maxDt = 0.05; this.tweens = []; this.waits = []; this.parts = []; this.fx = { lights: true };
+    const W = buildWall(); this.holds = W.holds; this.deco = W.deco; this.star = W.star;
+    this.routeHolds = this.holds.filter(h => !h.deco);
+    this.buildDecor();
     this.reset();
     this.resize();
     this._ro = new ResizeObserver(() => this.resize()); this._ro.observe(canvas.parentElement || canvas);
@@ -46,283 +35,262 @@ export class ClimbScene {
   dispose() { cancelAnimationFrame(this._raf); this._ro.disconnect(); this.disposed = true; }
   pause() { this.paused = true; } resume() { this.paused = false; this._last = performance.now(); }
 
-  // ================= data & layout =================
-  setCard(card) {
-    this.card = card;
-    if (!this.route || this.routeKey !== card.notes.length) { this.routeKey = card.notes.length; this.buildRoute(); }
-    this.colors = { top: TOPS[card.top], hat: HATS[card.hat], skin: SKINS[card.skin] };
-    this.assignNotes();
-  }
-  buildRoute() {
-    const r = rng(7);
-    this.route = [];
-    for (let k = 1; k <= ROUTE_N; k++) {
-      const y = Y0 + k * DY, hw = halfWidth(y);
-      const side = k % 2 ? -1 : 1;
-      const x = CX + side * Math.min(150, hw * 0.42) * (k % 3 === 0 ? 0.45 : 1);
-      this.route.push({ x, y, k, kind: 'jug', col: ROUTE_COL, rot: (r() - 0.5) * 1.2, size: 30 });
-    }
-    this.route.push({ x: STAR.x, y: STAR.y, k: ROUTE_N + 1, kind: 'star', size: 58 });
-    this.start = [{ x: -60, y: 330, kind: 'jug', col: ROUTE_COL, rot: -0.4, size: 30, start: true }, { x: 60, y: 330, kind: 'jug', col: ROUTE_COL, rot: 0.4, size: 30, start: true }];
-    this.slipAt = 3; this.dynoAt = 7;
-    this.route[this.dynoAt - 1].dyno = true;
-    // decorative holds everywhere (and for the feet)
-    this.filler = [];
-    for (let y = 120; y < 2250; y += 92) for (let x = -520; x <= 520; x += 96) {
-      const px = x + (r() - 0.5) * 60, py = y + (r() - 0.5) * 50;
-      if (Math.abs(px) > halfWidth(py) - 34) continue;
-      if ([...this.route, ...this.start].some(h => dist(h, { x: px, y: py }) < 70)) continue;
-      const kind = ['jug', 'crimp', 'sloper', 'pinch', 'pocket'][Math.floor(r() * 5)];
-      this.filler.push({ x: px, y: py, kind, col: HOLD_COLS[Math.floor(r() * HOLD_COLS.length)], rot: r() * 6.28, size: 16 + r() * 14 });
-    }
-    // big triangular volumes for a gym look
+  buildDecor() {
+    const r = rng(5);
     this.volumes = [];
     for (const t of TIERS) for (let i = 0; i < 2; i++) {
-      const y = lerp(t.y0 + 80, t.y1 - 120, r()), hw = halfWidth(y), x = (r() < 0.5 ? -1 : 1) * hw * (0.45 + r() * 0.3);
-      this.volumes.push({ x, y, s: 70 + r() * 50, rot: r() * 6.28, col: r() < 0.5 ? '#2f8d5a' : '#e8433a' });
+      const y = lerp(t.y0 + 90, t.y1 - 130, r()), hw = halfWidth(y), x = (i ? 1 : -1) * hw * (0.62 + r() * 0.18);
+      if (this.holds.some(h => dist(h, { x, y }) < 90)) continue;
+      this.volumes.push({ x, y, s: 60 + r() * 40, rot: r() * 6.28, col: r() < 0.5 ? '#2f8d5a' : '#e8433a' });
     }
-    this.lights = []; // bulbs along the tier edges
+    this.lights = [];
     for (const t of TIERS) for (let i = 0; i <= 10; i++) {
-      const u = i / 10; const y = lerp(t.y0 + 4, t.y1, u * 0.85), hw = halfWidth(y);
-      for (const s of [-1, 1]) this.lights.push({ x: s * (hw - 8), y, c: ['#ffd25e', '#ff6b5e', '#7fdc8f', '#7fb8ff'][(i + (s > 0 ? 2 : 0)) % 4], d: (y / 2400) });
+      const y = lerp(t.y0 + 4, t.y1, i / 10 * 0.85), hw = halfWidth(y);
+      for (const s of [-1, 1]) this.lights.push({ x: s * (hw - 8), y, c: ['#ffd25e', '#ff6b5e', '#7fdc8f', '#7fb8ff'][(i + (s > 0 ? 2 : 0)) % 4], d: y / 2400 });
     }
   }
-  assignNotes() {
-    const notes = this.card.notes.map(t => t.trim()).filter(Boolean);
-    for (const h of this.route) { h.note = null; h.ornament = false; }
-    const n = notes.length;
-    const slots = n === 1 ? [5] : Array.from({ length: n }, (_, i) => Math.round(lerp(2, ROUTE_N, i / (n - 1))));
-    slots.forEach((k, i) => { const h = this.route[k - 1]; if (h && h.kind !== 'star') { h.note = notes[i]; h.ornament = true; h.oc = ['#e8433a', '#f6b931', '#3b7ae0', '#9bd14a', '#f26aa3', '#7a4fd6'][i % 6]; } });
+
+  // ================= data =================
+  setCard(card) {
+    this.card = card;
+    this.colors = { top: TOPS[card.top], hat: HATS[card.hat], skin: SKINS[card.skin] };
+    const notes = card.notes.map(t => t.trim()).filter(Boolean), n = notes.length;
+    // notes hang on the tree as ornaments at the edge; climbing past one opens it
+    this.notes = notes.map((text, i) => {
+      const y = n === 1 ? 1200 : lerp(560, 2120, i / (n - 1)), side = i % 2 ? 1 : -1;
+      return { text, y, x: side * (halfWidth(y) - 26), side, col: NOTE_COLS[i % 6], open: this.notes?.[i]?.open || false };
+    });
   }
+  routeName(id) { const i = ROUTES.findIndex(r => r.id === id); return this.card?.routes?.[i] || ROUTES[i].id; }
 
   // ================= state =================
   reset() {
     this.stage = 'bag'; this.tweens = []; this.waits = []; this.parts = []; this.tags = [];
-    this.next = 0; this.busy = false; this.lit = 0; this.topped = false; this.auto = false; this.autoGen = (this.autoGen || 0) + 1;
-    this.bag = { dip: 0, squish: 0, puff: 0, cover: 0 };
-    this.cam = { y: 300, zoom: 1 };
-    this.charge = 0; this.charging = false;
-    this.hintAt = this.time + 2.5; this.hintT = 0;
-    this.banner = 0; this.facing = 0; this.wave = 0; this.cheer = 0;
-    // climber on the crash pad, chalking up
-    this.c = {
-      hands: { L: { x: -58, y: 205 }, R: { x: 58, y: 205 } }, feet: { L: { x: -26, y: 52 }, R: { x: 26, y: 52 } },
-      hip: { x: 0, y: 180 }, sh: { x: 0, y: 268 }, standing: true, swing: 0, sway: 0,
-    };
-    this.say = null;
+    this.busy = false; this.route = null; this.topped = false; this.auto = false; this.autoGen = (this.autoGen || 0) + 1; this.done = false;
+    this.bag = { dip: 0, squish: 0, cover: 0 };
+    this.cam = { y: 420 };
+    this.idle = 0; this.drag = null; this.treeGlow = 0; this.banner = 0; this.bannerHidden = false; this.wave = 0; this.facing = 0;
+    this.chalkHands = 0; this.highest = 0; this.say = null;
+    if (this.notes) for (const n of this.notes) n.open = false;
+    // limbs: where they hold (L) and where they are drawn (D)
+    this.L = { LH: { x: -58, y: 205, free: true }, RH: { x: 58, y: 205, free: true }, LF: { x: -26, y: GROUND, hold: { ground: true } }, RF: { x: 26, y: GROUND, hold: { ground: true } } };
+    this.D = {}; for (const k of LIMBS) this.D[k] = { x: this.L[k].x, y: this.L[k].y };
+    this.body = { sh: { x: 0, y: 268 }, hip: { x: 0, y: 180 } };
     this.onStage && this.onStage('bag');
   }
   wait(s) { return new Promise(r => this.waits.push({ at: this.time + s, r })); }
   tween(dur, fn, ease = eio) { return new Promise(r => this.tweens.push({ t0: this.time, dur, fn, ease, r })); }
+  sayIt(text, dur = 1.6) { this.say = { text, t0: this.time, dur }; }
+  get standing() { return this.L.LH.free; }
 
   // ================= input =================
   toWorld(cx, cy) {
     const r = this.canvas.getBoundingClientRect();
-    const x = (cx - r.left) * this.dpr, y = (cy - r.top) * this.dpr;
+    const x = (cx - r.left) * (this.W / r.width), y = (cy - r.top) * (this.H / r.height);
     return { x: (x - this.W / 2) / this.s, y: this.cam.y - (y - this.H / 2) / this.s, sx: x, sy: y };
   }
-  targetHold() { return this.next === 0 ? null : this.route[this.next - 1]; }
+  limbAt(p) {
+    let best = null, bd = 70;
+    for (const k of LIMBS) { const d = dist(p, this.D[k]); if (d < bd) { bd = d; best = k; } }
+    return best;
+  }
+  holdAt(p, r = 52) {
+    let best = null, bd = r;
+    for (const h of this.routeHolds) { const d = dist(p, h) - (h.top ? 30 : 0); if (d < bd) { bd = d; best = h; } }
+    if (!best && p.y < GROUND + 40 && p.y > -60) best = { ground: true, x: p.x, y: GROUND };
+    return best;
+  }
   pointerDown(cx, cy) {
     if (this.auto) return;
-    this.idle = 0; this.hintAt = this.time + 5;
+    this.idle = 0;
     const p = this.toWorld(cx, cy);
     if (this.stage === 'bag') { if (!this.busy) this.dip(); return; }
-    if (this.stage !== 'climb' && this.stage !== 'play') return;
     if (this.stage === 'play') { this.playTap(p); return; }
-    if (this.busy) return;
-    if (this.next === 0) { this.grabStart(); return; }
-    const h = this.targetHold();
-    if (h.dyno) { if (dist(p, h) < 220 || p.y > this.c.sh.y) { this.charging = true; this.charge = 0; this.sfx('charge'); } return; }
-    if (dist(p, h) < 130) this.moveTo(h);
-    else { const t = this.tags.find(t => t.h && dist(p, t.h) < 60); if (t) { t.t0 = this.time; t.big = true; } else this.nudge(); }
+    if (this.stage !== 'climb' || this.busy) return;
+    const tag = this.tags.find(t => dist(p, t.n) < 50); if (tag) { tag.t0 = this.time; return; }
+    const limb = this.limbAt(p);
+    this.drag = { limb, p0: p, p, moved: false };
+  }
+  pointerMove(cx, cy) {
+    const d = this.drag; if (!d) return;
+    d.p = this.toWorld(cx, cy);
+    if (dist(d.p, d.p0) > 12) d.moved = true;
   }
   pointerUp() {
-    if (!this.charging) return;
-    this.charging = false;
-    const h = this.targetHold();
-    if (this.charge < 0.35) { this.sayIt('Hold longer to charge!', 1.4); this.charge = 0; return; }
-    this.dyno(h);
+    const d = this.drag; this.drag = null;
+    if (!d || this.stage !== 'climb' || this.busy) return;
+    if (d.limb && d.moved) { const h = this.holdAt(d.p, 60); this.attempt(d.limb, h, true); return; }
+    // a tap: on a hold → the best limb goes there
+    const h = this.holdAt(d.p0, 56);
+    if (h) this.tapHold(h);
   }
-  nudge() { this.hintAt = this.time; this.hintT = 0; }
-
-  // ================= the story =================
+  tapHold(h) {
+    if (h.ground) return;
+    if (this.standing) { if (h.start) this.attempt(h.x < (this.startHolds(h.route)[0].x + this.startHolds(h.route)[1].x) / 2 + 1 ? 'LH' : 'RH', h); else this.nope(h.route ? 'start' : 'colour'); return; }
+    if (!allowed('LH', h, this.route)) { this.nope('colour'); return; }
+    // try the lower hand first, then the other; then a foot
+    const hands = ['LH', 'RH'].sort((a, b) => this.L[a].y - this.L[b].y);
+    for (const limb of hands) { if (h.y < this.L[limb].y - 10 && !h.top) continue; const m = moveHand(this.holds, this.L, limb, h, this.route); if (m.ok) { this.commit(limb, h, m.L); return; } }
+    for (const limb of ['LF', 'RF'].sort((a, b) => this.L[a].y - this.L[b].y)) { const m = tryMove(this.L, limb, h, this.route); if (m.ok) { this.commit(limb, h, m.L); return; } }
+    this.nope('far');
+  }
+  startHolds(route) { return this.holds.filter(x => x.start && x.route === route); }
+  attempt(limb, h, fromDrag = false) {
+    if (!h) { this.nope('miss'); return; }
+    if (this.standing) {
+      if (limb[1] !== 'H' || !h.start) { this.nope(h.route && !h.start ? 'start' : 'miss'); return; }
+      this.chooseRoute(h.route, limb, h); return;
+    }
+    if (limb[1] === 'H') {
+      if (h.ground) { this.nope('miss'); return; }
+      const m = moveHand(this.holds, this.L, limb, h, this.route);
+      if (!m.ok) { this.nope(m.why); return; }
+      this.commit(limb, h, m.L);
+    } else {
+      const m = tryMove(this.L, limb, h.ground ? { ...h, x: h.x } : h, this.route);
+      if (!m.ok) { this.nope(m.why); return; }
+      this.commit(limb, h, m.L);
+    }
+  }
+  nope(why) {
+    this.sfx('wave');
+    const col = this.route ? COL_NAME[this.route] : '';
+    this.sayIt({ colour: `Only ${col} holds on this route!`, far: 'Too far — try a closer one', busy: 'Already holding that', start: 'Start on a START hold', miss: this.route ? `Drop it on a ${col} hold` : 'Pick a START hold' }[why] || 'Hmm…', 1.6);
+  }
+  // ================= moves =================
+  async chooseRoute(route, limb, h) {
+    this.busy = true; this.route = route;
+    const st = this.startHolds(route), other = limb === 'LH' ? 'RH' : 'LH', oh = st.find(x => x !== h);
+    const gx = (st[0].x + st[1].x) / 2;
+    this.onStage('route');
+    // walk over, reach up with both hands
+    const f0 = { ...this.D.LF }, f1 = { ...this.D.RF };
+    await this.tween(0.5, k => { this.D.LF = { x: lerp(f0.x, gx - 26, k), y: GROUND + 14 * Math.abs(Math.sin(k * Math.PI * 2)) }; this.D.RF = { x: lerp(f1.x, gx + 26, k), y: GROUND + 14 * Math.abs(Math.sin(k * Math.PI * 2 + 1.5)) }; this.body.sh.x = this.body.hip.x = lerp(f0.x + 26, gx, k); }, x => x);
+    this.L = { LH: null, RH: null, LF: { x: gx - 26, y: GROUND, hold: { ground: true } }, RF: { x: gx + 26, y: GROUND, hold: { ground: true } } };
+    this.L[limb] = { x: h.x, y: h.y, hold: h }; this.L[other] = { x: oh.x, y: oh.y, hold: oh };
+    await this.animateTo(0.55);
+    this.sfx('grab');
+    const R = ROUTES.find(r => r.id === route);
+    this.sayIt(`${this.routeName(route)} · ${R.grade} — allez!`, 2);
+    this.busy = false; this.idle = 0;
+  }
+  async commit(limb, h, NL) {
+    this.busy = true;
+    const prev = this.L; this.L = NL;
+    await this.animateTo(limb[1] === 'H' ? 0.45 : 0.35, limb);
+    this.sfx(h.top ? 'ornament' : 'grab');
+    this.burst(this.L[limb].x, this.L[limb].y, 'chalk', 5);
+    void prev;
+    this.highest = Math.max(this.highest, this.L.LH.y, this.L.RH.y);
+    for (const n of this.notes) if (!n.open && this.highest + 40 >= n.y) { n.open = true; this.tags.push({ n, t0: this.time }); this.sfx('ornament'); this.burst(n.x, n.y, 'sparkle', 10); }
+    if (this.L.LH.hold?.top && this.L.RH.hold?.top) { this.busy = false; await this.topOut(); return; }
+    if ((this.L.LH.hold?.top || this.L.RH.hold?.top) && !this.saidMatch) { this.saidMatch = true; this.sayIt('Match the star with both hands!', 2); }
+    else if (Math.random() < 0.25) this.sayIt(['Allez!', 'Nice move!', 'Crushing it!', 'Send it!'][Math.floor(Math.random() * 4)], 1.1);
+    this.busy = false; this.idle = 0;
+  }
+  // animate the drawn limbs to the holds in this.L (the moved limb first, feet after)
+  async animateTo(dur, first) {
+    const from = {}; for (const k of LIMBS) from[k] = { ...this.D[k] };
+    const order = first ? [first, ...LIMBS.filter(k => k !== first)] : LIMBS;
+    await this.tween(dur + 0.25, k => {
+      order.forEach((limb, i) => {
+        const t0 = i === 0 ? 0 : 0.35 + i * 0.12, t = clamp01((k * (dur + 0.25) - t0 * dur) / dur);
+        const e = eio(t), a = from[limb], b = this.L[limb];
+        if (!b) return;
+        const moved = dist(a, b) > 3;
+        this.D[limb] = { x: lerp(a.x, b.x, e), y: lerp(a.y, b.y, e) + (moved ? 30 * Math.sin(Math.PI * e) : 0) };
+      });
+    }, x => x);
+    for (const k of LIMBS) this.D[k] = { x: this.L[k].x, y: this.L[k].y };
+  }
   async dip() {
     this.busy = true; this.sfx('dip');
     await this.tween(0.45, k => { this.bag.dip = k; });
     await this.tween(0.25, k => { this.bag.squish = Math.sin(k * Math.PI); });
     this.sfx('chalk');
-    // big chalk puff that clears to the wall
     for (let i = 0; i < 70; i++) this.parts.push({ kind: 'cloud', x: (Math.random() - 0.5) * 0.2, y: 0.55 + (Math.random() - 0.5) * 0.1, vx: (Math.random() - 0.5) * 1.6, vy: (Math.random() - 0.3) * 1.4, r: 0.05 + Math.random() * 0.08, life: 2.2, t: 0, screen: true });
     await this.tween(0.5, k => { this.bag.cover = k; this.bag.dip = 1 - k; });
-    this.stage = 'climb'; this.onStage('climb'); this.cam.y = 420;
-    this.chalkHands = 1;
+    this.stage = 'climb'; this.onStage('climb'); this.cam.y = 420; this.chalkHands = 1;
     await this.wait(0.35);
     await this.tween(1.1, k => { this.bag.cover = 1 - k; });
-    this.busy = false; this.hintAt = this.time + 1.2;
-    this.sayIt(this.card.to ? `Let's send it, ${this.card.to}!` : "Let's send it!", 2.2);
-  }
-  async grabStart() {
-    this.busy = true; this.sfx('grab'); this.c.standing = false;
-    const c = this.c, [a, b] = this.start;
-    await this.tween(0.55, k => { c.hands.L = lerpP({ x: -58, y: 205 }, a, k, 40); c.hands.R = lerpP({ x: 58, y: 205 }, b, k, 40); });
-    this.sfx('grab');
-    await this.placeFeet(0.3);
-    this.next = 1; this.busy = false;
-    this.sayIt('START!', 1.2);
-  }
-  // pick a foothold below the hips for one foot
-  footFor(side, hipY) {
-    const ideal = { x: this.c.hip.x + (side === 'L' ? -55 : 55), y: hipY - 120 };
-    let best = null, bd = 1e9;
-    for (const h of [...this.filler, ...this.route, ...this.start]) {
-      if (h.kind === 'star') continue;
-      const d = Math.hypot((h.x - ideal.x) * 1.2, h.y - ideal.y);
-      if (h.y < hipY - 200 || h.y > hipY - 50) continue;
-      if (d < bd) { bd = d; best = h; }
-    }
-    return best ? { x: best.x, y: best.y + 6 } : { x: ideal.x, y: Math.max(52, ideal.y) };
-  }
-  pose() { // where the body hangs for the current hands
-    const { L, R } = this.c.hands;
-    const top = Math.max(L.y, R.y), avg = (L.y + R.y) / 2;
-    const sh = { x: (L.x + R.x) / 2, y: Math.min(top - 70, avg - 40) };
-    const hip = { x: sh.x * 0.9, y: sh.y - 88 };
-    return { sh, hip };
-  }
-  async placeFeet(dur = 0.35) {
-    const c = this.c, p = this.pose();
-    const fL = this.footFor('L', p.hip.y), fR = this.footFor('R', p.hip.y);
-    const sL = { ...c.feet.L }, sR = { ...c.feet.R };
-    await this.tween(dur, k => { c.feet.L = lerpP(sL, fL, Math.min(1, k * 1.6), 30); c.feet.R = lerpP(sR, fR, Math.max(0, k * 1.6 - 0.6), 30); });
-    this.sfx('step');
-  }
-  async moveTo(h) {
-    this.busy = true;
-    const c = this.c, hand = h.x < (c.hands.L.x + c.hands.R.x) / 2 ? 'L' : 'R';
-    const from = { ...c.hands[hand] };
-    // the other hand moves up a little to match if needed (keeps arms from overstretching)
-    const other = hand === 'L' ? 'R' : 'L', of = { ...c.hands[other] };
-    const prev = this.next >= 2 ? this.route[this.next - 2] : null;
-    const otherTo = of.y < h.y - 250 && prev ? { x: prev.x, y: prev.y } : of;
-    await this.tween(0.5, k => { c.hands[hand] = lerpP(from, h, k, 45); c.hands[other] = lerpP(of, otherTo, k, 20); }, eio);
-    this.arrive(h);
-    await this.placeFeet(0.32);
-    if (h.k === this.slipAt) await this.slip();
-    this.next++;
-    this.busy = false;
-    if (h.kind === 'star') await this.topOut();
-  }
-  arrive(h) {
-    this.sfx(h.ornament ? 'ornament' : 'grab');
-    this.burst(h.x, h.y, h.ornament ? 'sparkle' : 'chalk', h.ornament ? 10 : 6);
-    h.done = true;
-    this.lit = Math.max(this.lit, h.k);
-    if (h.note) this.tags.push({ h, text: h.note, t0: this.time, big: true });
-    if (this.next === 1) this.sayIt('Nice!', 1);
-  }
-  async slip() {
-    const c = this.c;
-    await this.wait(0.25);
-    this.sfx('slip'); this.sayIt('Whoa—!', 1.1);
-    const fL = { ...c.feet.L }, fR = { ...c.feet.R };
-    await this.tween(0.25, k => { c.feet.L = { x: fL.x - 20 * k, y: fL.y - 90 * k }; c.feet.R = { x: fR.x + 20 * k, y: fR.y - 90 * k }; c.swing = k; }, eout);
-    await this.tween(1.0, k => { c.swing = (1 - k) * Math.cos(k * 14); });
-    c.swing = 0;
-    this.sfx('allez'); this.sayIt('Allez! 💪', 1.4);
-    await this.placeFeet(0.35);
-  }
-  async dyno(h) {
-    this.busy = true;
-    const c = this.c, sL = { ...c.hands.L }, sR = { ...c.hands.R }, fL = { ...c.feet.L }, fR = { ...c.feet.R };
-    this.sfx('dyno'); this.sayIt('DYNO!', 1.2);
-    // crouch, then fly
-    await this.tween(0.18, k => { c.crouch = k; });
-    const lift = h.y - (sL.y + sR.y) / 2;
-    await this.tween(0.55, k => {
-      c.crouch = 1 - k;
-      const up = lift * eout(k);
-      c.hands.L = { x: lerp(sL.x, h.x - 14, k), y: sL.y + up + 40 * Math.sin(Math.PI * k) };
-      c.hands.R = { x: lerp(sR.x, h.x + 14, k), y: sR.y + up + 40 * Math.sin(Math.PI * k) };
-      c.feet.L = { x: fL.x, y: fL.y + up * 0.9 }; c.feet.R = { x: fR.x, y: fR.y + up * 0.9 };
-    }, x => x);
-    this.sfx('catch'); this.arrive(h);
-    await this.tween(0.6, k => { c.swing = 0.6 * (1 - k) * Math.cos(k * 12); });
-    c.swing = 0; c.crouch = 0;
-    this.charge = 0;
-    await this.placeFeet(0.3);
-    this.next++; this.busy = false;
+    this.busy = false; this.idle = 0;
+    this.sayIt(this.card?.to ? `Pick a route, ${this.card.to}!` : 'Pick a route!', 2.4);
   }
   async topOut() {
     this.busy = true; this.topped = true;
-    const c = this.c;
     this.sfx('cheer'); this.sayIt('SENT IT! 🎉', 2);
-    // light the tree from the bottom up
     await this.tween(1.4, k => { this.treeGlow = k; });
-    // mantle onto the star and turn around
-    const sL = { ...c.hands.L }, sR = { ...c.hands.R };
-    await this.tween(0.8, k => {
-      c.mantle = k;
-      c.hands.L = { x: lerp(sL.x, -34, k), y: lerp(sL.y, TOP_Y + 130 + 70 * Math.sin(Math.PI * k), k) };
-      c.hands.R = { x: lerp(sR.x, 34, k), y: lerp(sR.y, TOP_Y + 130 + 70 * Math.sin(Math.PI * k), k) };
-    });
-    c.standingTop = true; this.facing = 1;
+    // mantle onto the star, stand up and turn around
+    const from = {}; for (const k of LIMBS) from[k] = { ...this.D[k] };
+    const to = { LH: { x: -60, y: STAR.y + 200 }, RH: { x: 74, y: STAR.y + 270 }, LF: { x: -30, y: STAR.y + 66 }, RF: { x: 30, y: STAR.y + 66 } };
+    await this.tween(1.0, k => { for (const l of LIMBS) this.D[l] = { x: lerp(from[l].x, to[l].x, k), y: lerp(from[l].y, to[l].y, k) + 60 * Math.sin(Math.PI * k) }; });
+    this.facing = 1; this.standTop = true; this.wave = 2.5;
     for (let i = 0; i < 5; i++) setTimeout(() => !this.disposed && this.firework(), i * 380);
-    this.wave = 2.5;
     this.stage = 'play'; this.onStage('top');
     await this.wait(0.8);
     await this.tween(0.6, k => { this.banner = k; }, k => back(k, 1.2));
     this.busy = false;
   }
   playTap(p) {
-    const c = this.c;
     if (this.banner > 0.5 && this.bannerRect) { const b = this.bannerRect; if (p.sx > b.x && p.sx < b.x + b.w && p.sy > b.y && p.sy < b.y + b.h) { this.bannerHidden = !this.bannerHidden; return; } }
-    if (dist(p, { x: c.hip.x, y: c.hip.y + 60 }) < 110) { this.wave = 1.6; this.sfx('wave'); this.sayIt(['Merry Christmas!', 'Ho ho ho! 🎄', 'Allez!', 'Best belayer ever!'][Math.floor(Math.random() * 4)], 1.5); return; }
-    const h = [...this.route].find(h => dist(p, h) < 60);
-    if (h && h.note) { const t = this.tags.find(t => t.h === h); if (t) { t.t0 = this.time; t.big = true; } this.sfx('ornament'); return; }
-    if (h) { this.sfx('ornament'); this.burst(h.x, h.y, 'sparkle', 8); return; }
+    if (dist(p, { x: this.body.hip.x, y: this.body.hip.y + 60 }) < 120) { this.wave = 1.6; this.sfx('wave'); this.sayIt(['Merry Christmas!', 'Ho ho ho! 🎄', 'Allez!', 'Best belayer ever!'][Math.floor(Math.random() * 4)], 1.5); return; }
+    const n = this.notes.find(n => dist(p, n) < 50); if (n) { const t = this.tags.find(t => t.n === n); if (t) t.t0 = this.time; this.sfx('ornament'); return; }
     this.firework(p.x, p.y);
   }
   firework(x, y) {
-    x = x ?? (Math.random() - 0.5) * 700; y = y ?? (TOP_Y - 200 + Math.random() * 300);
+    x = x ?? (Math.random() - 0.5) * 700; y = y ?? (STAR.y - 200 + Math.random() * 300);
     this.sfx('firework'); this.burst(x, y, 'firework', 26);
   }
-  sayIt(text, dur = 1.6) { this.say = { text, t0: this.time, dur }; }
   burst(x, y, kind, n) {
     for (let i = 0; i < n; i++) {
       const a = Math.random() * Math.PI * 2, sp = kind === 'firework' ? 200 + Math.random() * 260 : 60 + Math.random() * 120;
       this.parts.push({ kind, x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp + (kind === 'chalk' ? 40 : 0), t: 0, life: kind === 'firework' ? 1.4 : 0.9, r: kind === 'chalk' ? 10 + Math.random() * 12 : 5 + Math.random() * 5, col: HOLD_COLS[Math.floor(Math.random() * HOLD_COLS.length)] });
     }
   }
+  // the next suggested move: [limb, hold]
+  suggestion() {
+    if (this.stage !== 'climb' || this.busy) return null;
+    if (this.standing) { const st = this.startHolds('pink'); return { limb: 'LH', hold: st[0] }; }
+    const m = bestHand(this.holds, this.L, this.route);
+    return m ? { limb: m.limb, hold: m.hold } : null;
+  }
 
   // ================= autoplay (video) =================
-  async autoplay() {
+  async autoplay(route = 'pink') {
     const gen = this.autoGen; this.auto = true;
     const alive = () => gen === this.autoGen && !this.disposed;
-    const ghost = this.ghost = { x: 0.62, y: 0.9, on: true, press: 0, world: false };
-    const moveScreen = async (x, y, dur = 0.6) => { const s = { x: ghost.x, y: ghost.y }; ghost.world = false; await this.tween(dur, k => { ghost.x = lerp(s.x, x, k); ghost.y = lerp(s.y, y, k); }); };
+    const ghost = this.ghost = { x: 0.62, y: 0.9, on: true, press: 0 };
+    const scr = p => ({ x: (p.x * this.s + this.W / 2) / this.W, y: (this.H / 2 - (p.y - this.cam.y) * this.s) / this.H });
+    const moveTo = async (fn, dur = 0.6) => { const s = { x: ghost.x, y: ghost.y }; await this.tween(dur, k => { const t = fn(); ghost.x = lerp(s.x, t.x, k); ghost.y = lerp(s.y, t.y, k); }); };
     const press = async () => { await this.tween(0.16, k => { ghost.press = Math.sin(Math.PI * k); }); };
     await this.wait(1.2); if (!alive()) return;
-    await moveScreen(0.5, 0.52, 0.8); await press(); await this.dip();
-    await this.wait(1.4); if (!alive()) return;
-    const toScreen = h => ({ x: (h.x * this.s + this.W / 2) / this.W, y: (this.H / 2 - (h.y - this.cam.y) * this.s) / this.H });
-    await moveScreen(0.5, 0.62, 0.5); await press(); await this.grabStart();
-    for (let i = 0; i <= ROUTE_N && alive(); i++) {
-      await this.wait(i === 0 ? 0.6 : 0.5);
-      while (this.busy && alive()) await this.wait(0.1);
-      const h = this.targetHold(); if (!h) break;
-      const p = toScreen(h); await moveScreen(p.x, p.y, 0.45); await press();
-      if (h.dyno) {
-        this.charging = true; this.charge = 0; this.sfx('charge');
-        await this.tween(0.9, k => { ghost.press = 1; });
-        this.charging = false; ghost.press = 0; await this.dyno(h);
-      } else await this.moveTo(h);
-      if (h.note) await this.wait(2.2);
+    await moveTo(() => ({ x: 0.5, y: 0.52 }), 0.8); await press(); await this.dip();
+    await this.wait(1.6); if (!alive()) return;
+    // drag the left hand to the route's start
+    const st = this.startHolds(route);
+    const dragLimb = async (limb, hold) => {
+      await moveTo(() => scr(this.D[limb]), 0.5); ghost.press = 1;
+      const a = { ...this.D[limb] };
+      await this.tween(0.55, k => { const p = { x: lerp(a.x, hold.x, eio(k)), y: lerp(a.y, hold.y, eio(k)) }; this.D[limb] = p; const q = scr(p); ghost.x = q.x; ghost.y = q.y; });
+      ghost.press = 0;
+    };
+    await dragLimb('LH', st[0]); await this.chooseRoute(route, 'LH', st[0]);
+    const path = solveHands(this.holds, route, this.L) || [];
+    for (const step of path) {
+      if (!alive()) return;
+      await this.wait(0.35);
+      const m = moveHand(this.holds, this.L, step.limb, step.hold, route); if (!m.ok) break;
+      await dragLimb(step.limb, step.hold);
+      await this.commit(step.limb, step.hold, m.L);
+      if (this.tags.length && this.time - this.tags[this.tags.length - 1].t0 < 0.2) await this.wait(1.8);
+      if (this.topped) break;
     }
+    ghost.on = false;
     while (this.busy && alive()) await this.wait(0.1);
-    await this.wait(5);
-    if (!alive()) return;
-    const cp = toScreen({ x: this.c.hip.x, y: this.c.hip.y + 60 });
-    await moveScreen(cp.x, cp.y, 0.6); await press(); this.wave = 1.6; this.sfx('wave'); this.sayIt('Merry Christmas!', 1.5);
+    await this.wait(4.5); if (!alive()) return;
+    ghost.on = true;
+    await moveTo(() => scr({ x: this.body.hip.x, y: this.body.hip.y + 60 }), 0.6); await press();
+    this.wave = 1.6; this.sfx('wave'); this.sayIt('Merry Christmas!', 1.5);
     await this.wait(1.2); ghost.on = false;
     this.auto = false; this.done = true;
   }
@@ -330,18 +298,16 @@ export class ClimbScene {
   // ================= frame loop =================
   resize() {
     const el = this.canvas, p = el.parentElement || el;
-    const dpr = Math.min(2, window.devicePixelRatio || 1); this.dpr = dpr;
+    const dpr = this.fixedSize ? 1 : Math.min(2, window.devicePixelRatio || 1); this.dpr = dpr;
     const w = this.fixedSize ? this.fixedSize[0] : p.clientWidth, h = this.fixedSize ? this.fixedSize[1] : p.clientHeight;
-    el.width = Math.max(2, Math.round(w * (this.fixedSize ? 1 : dpr))); el.height = Math.max(2, Math.round(h * (this.fixedSize ? 1 : dpr)));
-    if (this.fixedSize) this.dpr = 1;
+    el.width = Math.max(2, Math.round(w * dpr)); el.height = Math.max(2, Math.round(h * dpr));
     this.W = el.width; this.H = el.height;
-    // fit ~1250 units wide, ~1000 tall
-    this.s = this.W / this.H < 0.8 ? this.W / 1120 : Math.min(this.W / 1250, this.H / 950);
+    this.s = this.W / this.H < 0.8 ? this.W / 1180 : Math.min(this.W / 1280, this.H / 950);
   }
   _loop(now) {
     if (this.disposed) return;
     this._raf = requestAnimationFrame(this._loop);
-    if (this.paused || this.external) { this._last = now; return; }
+    if (this.paused) { this._last = now; return; }
     const dt = Math.min(this.maxDt, (now - this._last) / 1000); this._last = now;
     this.step(dt); this.draw();
   }
@@ -349,21 +315,27 @@ export class ClimbScene {
     this.time += dt; const t = this.time;
     for (let i = this.waits.length - 1; i >= 0; i--) if (t >= this.waits[i].at) { const w = this.waits.splice(i, 1)[0]; w.r(); }
     for (let i = this.tweens.length - 1; i >= 0; i--) { const tw = this.tweens[i], k = clamp01((t - tw.t0) / tw.dur); tw.fn(tw.ease(k)); if (k >= 1) { this.tweens.splice(i, 1); tw.r(); } }
-    if (this.charging) this.charge = Math.min(1, this.charge + dt / 0.8);
-    // body follows the hands
-    const c = this.c;
-    if (!c.standing) {
-      const p = this.pose();
-      const k = 1 - Math.pow(0.0001, dt);
-      const swing = (c.swing || 0) * 60, crouch = (c.crouch || 0) * 30;
-      const mant = c.mantle || 0;
-      const shT = { x: p.sh.x + swing, y: p.sh.y - crouch + mant * 120 }, hipT = { x: p.hip.x + swing * 1.6, y: p.hip.y - crouch + mant * 150 };
-      c.sh.x = lerp(c.sh.x, shT.x, k); c.sh.y = lerp(c.sh.y, shT.y, k); c.hip.x = lerp(c.hip.x, hipT.x, k); c.hip.y = lerp(c.hip.y, hipT.y, k);
-      if (c.standingTop) { c.feet.L = lerpP(c.feet.L, { x: -26, y: STAR.y + 66 }, k, 0); c.feet.R = lerpP(c.feet.R, { x: 26, y: STAR.y + 66 }, k, 0); c.hip = lerpP(c.hip, { x: 0, y: STAR.y + 196 }, k, 0); c.sh = lerpP(c.sh, { x: 0, y: STAR.y + 284 }, k, 0); }
+    this.idle += dt;
+    // the dragged limb follows the finger (within reach)
+    const D = { ...this.D };
+    if (this.drag && this.drag.limb && this.drag.moved) {
+      const k = this.drag.limb, b = this.body, root = k[1] === 'H' ? { x: b.sh.x + (k[0] === 'L' ? -24 : 24), y: b.sh.y } : { x: b.hip.x + (k[0] === 'L' ? -16 : 16), y: b.hip.y };
+      const max = (k[1] === 'H' ? BODY.arm : BODY.leg) * 1.25, p = this.drag.p, d = dist(root, p);
+      D[k] = d > max ? { x: root.x + (p.x - root.x) * max / d, y: root.y + (p.y - root.y) * max / d } : { x: p.x, y: p.y };
+      this.D[k] = D[k];
     }
-    // camera
-    const targetY = this.stage === 'bag' ? 420 : clamp((c.sh.y + c.hip.y) / 2 + (this.stage === 'play' ? -120 : 60), 420, this.stage === 'play' ? STAR.y + 60 : TOP_Y - 20);
-    this.cam.y = lerp(this.cam.y, targetY, 1 - Math.pow(0.02, dt));
+    // body
+    const k = 1 - Math.pow(0.0005, dt);
+    let target;
+    if (this.standTop) target = { sh: { x: 0, y: STAR.y + 322 }, hip: { x: 0, y: STAR.y + 234 } };
+    else if (this.standing) target = { sh: { x: (this.D.LF.x + this.D.RF.x) / 2, y: 268 }, hip: { x: (this.D.LF.x + this.D.RF.x) / 2, y: 180 } };
+    else { const sb = solveBody(this.D); target = { sh: sb.sh, hip: sb.hip }; }
+    for (const part of ['sh', 'hip']) { this.body[part].x = lerp(this.body[part].x, target[part].x, k); this.body[part].y = lerp(this.body[part].y, target[part].y, k); }
+    if (this.standing && !this.drag) { const sx = this.body.sh.x; this.D.LH = { x: sx - 58, y: 205 + Math.sin(t * 2) * 3 }; this.D.RH = { x: sx + 58, y: 205 + Math.sin(t * 2 + 1) * 3 }; }
+    // camera follows the climber (or the drag)
+    const focus = this.drag && this.drag.moved ? Math.max(this.drag.p.y - 150, (this.body.sh.y + this.body.hip.y) / 2) : (this.body.sh.y + this.body.hip.y) / 2;
+    const targetY = this.stage === 'bag' ? 420 : clamp(focus + (this.stage === 'play' ? -120 : 90), 420, this.stage === 'play' ? STAR.y + 60 : STAR.y - 40);
+    this.cam.y = lerp(this.cam.y, targetY, 1 - Math.pow(0.03, dt));
     for (let i = this.parts.length - 1; i >= 0; i--) {
       const p = this.parts[i]; p.t += dt;
       if (p.t > p.life) { this.parts.splice(i, 1); continue; }
@@ -386,7 +358,12 @@ export class ClimbScene {
     g.save(); g.translate(W / 2, H / 2 + this.cam.y * s); g.scale(s, -s);
     this.drawWall(g);
     this.drawHolds(g);
-    this.drawClimber(g);
+    this.drawNotes(g);
+    g.restore();
+    this.drawRouteTags(g);
+    g.save(); g.translate(W / 2, H / 2 + this.cam.y * s); g.scale(s, -s);
+    this.drawClimber(g, true);
+    this.drawClimber(g, false);
     this.drawParts(g, false);
     g.restore();
     this.drawTags(g);
@@ -416,25 +393,24 @@ export class ClimbScene {
     }
   }
   drawWall(g) {
-    const t = this.time;
-    // crash pad
-    g.fillStyle = '#3b3f8f'; roundRect(g, -700, -60, 1400, 110, 18); g.fill();
+    g.fillStyle = '#3b3f8f'; roundRect(g, -760, -60, 1520, 110, 18); g.fill();
     g.strokeStyle = 'rgba(255,255,255,0.25)'; g.lineWidth = 4; for (let x = -500; x <= 500; x += 250) { g.beginPath(); g.moveTo(x, -55); g.lineTo(x, 45); g.stroke(); }
-    // trunk
-    g.fillStyle = '#b7834f'; g.fillRect(-TRUNK.w, 0, TRUNK.w * 2, TRUNK.y1);
-    g.strokeStyle = INK; g.lineWidth = 6; g.strokeRect(-TRUNK.w, 0, TRUNK.w * 2, TRUNK.y1);
-    // tiers (back to front so the upper ones overlap)
+    // the base of the tree: a big wrapped present (the start zone)
+    g.fillStyle = '#d9473e'; g.fillRect(-TRUNK.w, 0, TRUNK.w * 2, TRUNK.y1);
+    g.fillStyle = 'rgba(255,255,255,0.16)'; for (let x = -TRUNK.w; x < TRUNK.w; x += 80) { g.beginPath(); g.moveTo(x, 0); g.lineTo(x + 40, 0); g.lineTo(x + 40 + 60, TRUNK.y1); g.lineTo(x + 60, TRUNK.y1); g.closePath(); g.fill(); }
+    g.fillStyle = 'rgba(0,0,0,0.14)'; for (let y = 25; y < TRUNK.y1; y += 50) for (let x = -TRUNK.w + 25; x < TRUNK.w; x += 50) { g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill(); }
+    g.fillStyle = '#f6b931'; g.fillRect(-TRUNK.w, TRUNK.y1 * 0.42, TRUNK.w * 2, 34);
+    g.strokeStyle = INK; g.lineWidth = 4; g.strokeRect(-TRUNK.w, TRUNK.y1 * 0.42, TRUNK.w * 2, 34);
+    g.lineWidth = 6; g.strokeRect(-TRUNK.w, 0, TRUNK.w * 2, TRUNK.y1);
     TIERS.forEach((tr, i) => {
       g.beginPath(); g.moveTo(-tr.w0, tr.y0); g.lineTo(tr.w0, tr.y0); g.lineTo(tr.w1, tr.y1); g.lineTo(-tr.w1, tr.y1); g.closePath();
       g.fillStyle = ['#2c9a5a', '#2a9154', '#28894f', '#26804a'][i]; g.fill();
       g.save(); g.clip();
-      // plywood panel seams + t-nut grid
       g.strokeStyle = 'rgba(0,0,0,0.12)'; g.lineWidth = 3;
       for (let x = -600; x <= 600; x += 200) { g.beginPath(); g.moveTo(x, tr.y0); g.lineTo(x, tr.y1); g.stroke(); }
       for (let y = tr.y0; y <= tr.y1; y += 200) { g.beginPath(); g.moveTo(-600, y); g.lineTo(600, y); g.stroke(); }
       g.fillStyle = 'rgba(0,0,0,0.18)';
       for (let y = tr.y0 + 25; y < tr.y1; y += 50) for (let x = -575; x < 600; x += 50) { g.beginPath(); g.arc(x, y, 3, 0, 7); g.fill(); }
-      // snow on the edge
       g.fillStyle = '#f7f7fb'; g.beginPath(); g.moveTo(-tr.w0 - 10, tr.y0 - 5);
       for (let k = 0; k <= 12; k++) { const x = lerp(-tr.w0, tr.w0, k / 12); g.lineTo(x, tr.y0 + 18 + (k % 2) * 16); }
       g.lineTo(tr.w0 + 10, tr.y0 - 5); g.closePath(); g.fill();
@@ -442,7 +418,6 @@ export class ClimbScene {
       g.beginPath(); g.moveTo(-tr.w0, tr.y0); g.lineTo(tr.w0, tr.y0); g.lineTo(tr.w1, tr.y1); g.lineTo(-tr.w1, tr.y1); g.closePath();
       g.strokeStyle = INK; g.lineWidth = 7; g.stroke();
     });
-    // volumes
     for (const v of this.volumes) {
       g.save(); g.translate(v.x, v.y); g.rotate(v.rot);
       g.beginPath(); g.moveTo(0, v.s); g.lineTo(v.s * 0.9, -v.s * 0.5); g.lineTo(-v.s * 0.9, -v.s * 0.5); g.closePath();
@@ -450,7 +425,6 @@ export class ClimbScene {
       g.beginPath(); g.moveTo(0, v.s); g.lineTo(0, -v.s * 0.1); g.lineTo(v.s * 0.9, -v.s * 0.5); g.moveTo(0, -v.s * 0.1); g.lineTo(-v.s * 0.9, -v.s * 0.5); g.strokeStyle = 'rgba(0,0,0,0.2)'; g.lineWidth = 3; g.stroke();
       g.restore();
     }
-    // string lights along the tier edges: dim until you top out (or when Lights are on, softly)
     const glowK = this.treeGlow || 0;
     for (const L of this.lights) {
       const on = this.fx.lights ? Math.max(0.35, glowK > L.d ? 1 : 0) : (glowK > L.d ? 1 : 0.12);
@@ -459,95 +433,137 @@ export class ClimbScene {
       g.fillStyle = on > 0.3 ? L.c : '#6b6b6b'; g.beginPath(); g.arc(L.x, L.y, 8, 0, 7); g.fill();
       g.strokeStyle = INK; g.lineWidth = 2.5; g.stroke();
     }
-    // route tag at the start
-    g.save(); g.translate(TRUNK.w + 20, 200); g.scale(1, -1); g.rotate(0.04);
-    g.fillStyle = '#fffdf6'; roundRect(g, 0, 0, 210, 120, 10); g.fill(); g.strokeStyle = INK; g.lineWidth = 4; g.stroke();
-    g.fillStyle = ROUTE_COL; g.fillRect(0, 0, 210, 26);
-    g.fillStyle = '#fff'; g.font = `700 16px ${FONT}`; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText('ROUTE', 12, 14);
-    g.fillStyle = INK; g.font = `22px ${MARKER}`; fitLine(g, this.card?.route || 'Jingle Crimps', 12, 54, 186);
-    g.font = `700 15px ${FONT}`; g.fillText(`Grade ${this.card?.grade || 'V3'}`, 12, 84);
-    g.font = `14px ${FONT}`; g.fillStyle = '#5b5866'; fitLine(g, `Set by ${this.card?.from || 'a friend'}`, 12, 105, 186);
-    g.restore();
   }
   drawHolds(g) {
-    for (const h of this.filler) drawHold(g, h, 1);
-    for (const h of this.start) { drawHold(g, h, 1); this.tape(g, h); }
-    const target = this.stage === 'climb' && !this.busy ? (this.next === 0 ? null : this.targetHold()) : null;
-    for (const h of this.route) {
-      if (h.kind === 'star') { this.drawStar(g, h); continue; }
-      if (h.ornament) drawOrnament(g, h, h.done || (this.treeGlow || 0) > h.y / 2400, this.time); else drawHold(g, h, 1);
-      if (!h.ornament) this.tape(g, h);
-      if (h.dyno) { g.save(); g.translate(h.x + 40, h.y + 34); g.scale(1, -1); g.fillStyle = '#ff5fa2'; g.font = `18px ${MARKER}`; g.fillText('DYNO!', 0, 0); g.restore(); }
-    }
-    if (target || (this.stage === 'climb' && this.next === 0)) {
-      const hs = target ? [target] : this.start;
-      for (const h of hs) {
-        const p = 0.5 + 0.5 * Math.sin(this.time * 5);
-        g.strokeStyle = `rgba(255,255,255,${0.5 + 0.5 * p})`; g.lineWidth = 6;
-        g.beginPath(); g.arc(h.x, h.y, (h.size || 30) + 16 + 8 * p, 0, 7); g.stroke();
-        g.strokeStyle = `rgba(255,95,162,${0.6})`; g.lineWidth = 3; g.beginPath(); g.arc(h.x, h.y, (h.size || 30) + 26 + 8 * p, 0, 7); g.stroke();
-      }
-      if (target && target.dyno && this.charging) {
-        g.strokeStyle = '#ffd25e'; g.lineWidth = 12; g.lineCap = 'round';
-        g.beginPath(); g.arc(this.c.sh.x, this.c.sh.y - 20, 70, Math.PI / 2, Math.PI / 2 - Math.PI * 2 * this.charge, true); g.stroke();
+    const dragging = this.drag && this.drag.moved && this.drag.limb;
+    g.globalAlpha = this.route ? 0.55 : 0.9;
+    for (const h of this.deco) drawHold(g, h);
+    g.globalAlpha = 1;
+    for (const h of this.routeHolds) {
+      if (h.top) { this.drawStar(g, h); continue; }
+      const mine = !this.route || h.route === this.route;
+      g.globalAlpha = mine ? 1 : 0.6;
+      drawHold(g, h);
+      // route tape next to the hold (start holds get a START tag)
+      g.save(); g.translate(h.x - h.size - 8, h.y - h.size * 0.6); g.rotate(-0.4); g.fillStyle = h.col; g.fillRect(-10, -4, 20, 8); g.restore();
+      if (h.start) { g.save(); g.translate(h.x, h.y - 46); g.scale(1, -1); g.fillStyle = h.col; roundRect(g, -30, -11, 60, 22, 5); g.fill(); g.strokeStyle = INK; g.lineWidth = 2.5; g.stroke(); g.fillStyle = '#fff'; g.font = `800 14px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('START', 0, 1); g.restore(); }
+      g.globalAlpha = 1;
+      if (dragging) {
+        const ok = this.standing ? h.start && this.drag.limb[1] === 'H' : allowed(this.drag.limb, h, this.route);
+        if (ok) { g.strokeStyle = `rgba(255,255,255,${0.55 + 0.35 * Math.sin(this.time * 6)})`; g.lineWidth = 5; g.beginPath(); g.arc(h.x, h.y, h.size + 14, 0, 7); g.stroke(); }
       }
     }
   }
-  tape(g, h) { g.save(); g.translate(h.x - 26, h.y - 30); g.rotate(-0.3); g.fillStyle = ROUTE_COL; g.fillRect(-12, -5, 24, 10); g.restore(); }
   drawStar(g, h) {
     const glow = (this.treeGlow || 0), pulse = 0.5 + 0.5 * Math.sin(this.time * 3);
-    if (glow > 0.9 || this.next === ROUTE_N + 1) { g.fillStyle = `rgba(255,214,90,${0.18 + 0.15 * pulse + 0.25 * glow})`; g.beginPath(); g.arc(h.x, h.y, 120 + 20 * pulse, 0, 7); g.fill(); }
+    if (glow > 0.9 || this.L.LH.hold?.top || this.L.RH.hold?.top) { g.fillStyle = `rgba(255,214,90,${0.18 + 0.15 * pulse + 0.25 * glow})`; g.beginPath(); g.arc(h.x, h.y, 120 + 20 * pulse, 0, 7); g.fill(); }
     g.save(); g.translate(h.x, h.y); g.rotate(Math.sin(this.time * 1.5) * 0.05);
     starPath(g, 0, 0, 70, 30, 5); g.fillStyle = glow > 0.95 ? '#ffd65a' : '#f2c14e'; g.fill(); g.strokeStyle = INK; g.lineWidth = 7; g.stroke();
     starPath(g, 0, 4, 40, 17, 5); g.fillStyle = 'rgba(255,255,255,0.35)'; g.fill();
     g.restore();
   }
-  drawClimber(g) {
-    const c = this.c, col = this.colors || { top: '#e8433a', hat: '#2c9a5a', skin: '#f7d4bc' };
-    const face = this.facing > 0;
-    const { sh, hip } = c;
-    const shL = { x: sh.x - 26, y: sh.y - 4 }, shR = { x: sh.x + 26, y: sh.y - 4 };
-    const hpL = { x: hip.x - 16, y: hip.y }, hpR = { x: hip.x + 16, y: hip.y };
-    let hL = c.hands.L, hR = c.hands.R;
-    if (face) { const w = this.wave > 0 ? Math.sin(this.time * 14) * 30 : 0; hL = { x: sh.x - 60, y: sh.y - 70 }; hR = { x: sh.x + 70 + w * 0.3, y: sh.y + 80 + w }; }
-    const limb = (a, b, l1, l2, out, c1, c2, w1, w2, end) => {
-      const j = ik(a, b, l1, l2, out);
+  drawNotes(g) {
+    for (const n of this.notes || []) {
+      const sway = Math.sin(this.time * 1.6 + n.y) * 0.08;
+      g.save(); g.translate(n.x, n.y + 40); g.rotate(sway);
+      g.strokeStyle = '#f4f1ea'; g.lineWidth = 3; g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -40); g.stroke();
+      if (n.open) { g.fillStyle = 'rgba(255,230,150,0.45)'; g.beginPath(); g.arc(0, -72, 50 + 4 * Math.sin(this.time * 4), 0, 7); g.fill(); }
+      g.fillStyle = '#c9c3b6'; g.strokeStyle = INK; g.lineWidth = 4; roundRect(g, -10, -42, 20, 14, 4); g.fill(); g.stroke();
+      g.fillStyle = n.col; g.beginPath(); g.arc(0, -72, 32, 0, 7); g.fill(); g.lineWidth = 5; g.stroke();
+      g.strokeStyle = 'rgba(255,255,255,0.8)'; g.lineWidth = 5; g.beginPath(); g.moveTo(-28, -66); g.quadraticCurveTo(0, -82, 28, -66); g.stroke();
+      g.fillStyle = 'rgba(255,255,255,0.55)'; g.beginPath(); g.ellipse(-11, -58, 8, 5, -0.6, 0, 7); g.fill();
+      g.save(); g.scale(1, -1); g.fillStyle = n.open ? '#fff' : 'rgba(255,255,255,0.85)'; g.font = `800 22px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(n.open ? '♥' : '?', 0, 72); g.restore();
+      g.restore();
+    }
+  }
+  // ---- the climber ----
+  drawClimber(g, shadow) {
+    const col = this.colors || { top: '#e8433a', hat: '#2c9a5a', skin: '#f7d4bc' };
+    const face = this.facing > 0, b = this.body, t = this.time;
+    const sh = b.sh, hip = b.hip;
+    if (shadow) { g.save(); g.translate(10, -14); g.globalAlpha = 0.16; }
+    const K = shadow ? '#000' : null, C = c => K || c;
+    const shL = { x: sh.x - 24, y: sh.y - 6 }, shR = { x: sh.x + 24, y: sh.y - 6 };
+    const hpL = { x: hip.x - 15, y: hip.y }, hpR = { x: hip.x + 15, y: hip.y };
+    let hL = this.D.LH, hR = this.D.RH;
+    if (face) { const w = this.wave > 0 ? Math.sin(t * 14) * 28 : 0; hL = { x: sh.x - 62, y: sh.y - 66 }; hR = { x: sh.x + 74 + w * 0.3, y: sh.y + 84 + w }; }
+    const reach = (h, f, max) => { const d = dist(h, f); return d <= max ? f : { x: h.x + (f.x - h.x) * max / d, y: h.y + (f.y - h.y) * max / d }; };
+    const fL = reach(hpL, this.D.LF, BODY.leg * 1.05), fR = reach(hpR, this.D.RF, BODY.leg * 1.05);
+    const pants = '#3a3a5c', pantsHi = '#4d4d78', shoe = '#ff8a3d', rand = '#2b2733';
+    const seg = (a, j, e, c1, c2, w1, w2) => {
       g.lineCap = 'round'; g.lineJoin = 'round';
-      g.strokeStyle = INK; g.lineWidth = w1 + 7; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(j.x, j.y); g.lineTo(b.x, b.y); g.stroke();
-      g.strokeStyle = c1; g.lineWidth = w1; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(j.x, j.y); g.stroke();
-      g.strokeStyle = c2; g.lineWidth = w2; g.beginPath(); g.moveTo(j.x, j.y); g.lineTo(b.x, b.y); g.stroke();
-      end && end(b, j);
+      g.strokeStyle = C(INK); g.lineWidth = w1 + 7; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(j.x, j.y); g.stroke();
+      g.lineWidth = w2 + 7; g.beginPath(); g.moveTo(j.x, j.y); g.lineTo(e.x, e.y); g.stroke();
+      g.strokeStyle = C(c1); g.lineWidth = w1; g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(j.x, j.y); g.stroke();
+      g.strokeStyle = C(c2); g.lineWidth = w2; g.beginPath(); g.moveTo(j.x, j.y); g.lineTo(e.x, e.y); g.stroke();
     };
-    const pants = '#3a3550', shoe = '#ff8a3d';
-    const foot = (b, j) => { g.save(); g.translate(b.x, b.y); const a = Math.atan2(b.y - j.y, b.x - j.x); g.fillStyle = shoe; g.strokeStyle = INK; g.lineWidth = 4; g.beginPath(); g.ellipse(0, -4, 20, 11, a * 0 + (b.x < hip.x ? 0.2 : -0.2), 0, 7); g.fill(); g.stroke(); g.restore(); };
-    const hand = (b) => { g.fillStyle = col.skin; g.strokeStyle = INK; g.lineWidth = 4; g.beginPath(); g.arc(b.x, b.y, 13, 0, 7); g.fill(); g.stroke(); if (this.chalkHands) { g.fillStyle = 'rgba(255,255,255,0.75)'; g.beginPath(); g.arc(b.x, b.y + 2, 9, 0, 7); g.fill(); } };
-    const reach = (h, f, max) => { const d = dist(h, f); return d <= max ? f : { x: h.x + (f.x - h.x) * max / d * 0.9 + (f.x < h.x ? -6 : 6), y: h.y + (f.y - h.y) * max / d }; };
-    limb(hpL, reach(hpL, c.feet.L, 140), 68, 66, -1, pants, pants, 24, 20, foot);
-    limb(hpR, reach(hpR, c.feet.R, 140), 68, 66, 1, pants, pants, 24, 20, foot);
-    // torso
+    // legs: rolled-up pants and climbing shoes
+    for (const [hp, f, dir] of [[hpL, fL, -1], [hpR, fR, 1]]) {
+      const j = ik(hp, f, 92, 92, dir);
+      seg(hp, j, f, pants, pants, 26, 22);
+      if (!shadow) { g.strokeStyle = pantsHi; g.lineWidth = 5; g.beginPath(); g.moveTo(lerp(hp.x, j.x, 0.2) + dir * 6, lerp(hp.y, j.y, 0.2)); g.lineTo(lerp(hp.x, j.x, 0.8) + dir * 6, lerp(hp.y, j.y, 0.8)); g.stroke(); }
+      // cuff
+      const cx = lerp(j.x, f.x, 0.8), cy = lerp(j.y, f.y, 0.8);
+      g.fillStyle = C('#5a5a86'); g.strokeStyle = C(INK); g.lineWidth = 3.5; g.beginPath(); g.ellipse(cx, cy, 15, 8, Math.atan2(f.y - j.y, f.x - j.x) + Math.PI / 2, 0, 7); g.fill(); g.stroke();
+      // shoe: pointy toe towards the wall side
+      g.save(); g.translate(f.x, f.y); g.scale(dir, 1);
+      g.fillStyle = C(shoe); g.strokeStyle = C(INK); g.lineWidth = 4;
+      g.beginPath(); g.moveTo(-14, 10); g.quadraticCurveTo(-18, -8, -4, -12); g.lineTo(18, -10); g.quadraticCurveTo(28, -8, 24, 0); g.quadraticCurveTo(10, 12, -14, 10); g.fill(); g.stroke();
+      g.fillStyle = C(rand); g.beginPath(); g.moveTo(-6, -12); g.lineTo(18, -10); g.quadraticCurveTo(28, -8, 24, -2); g.lineTo(-4, -5); g.closePath(); g.fill();
+      g.fillStyle = C('#fff'); g.fillRect(-8, -1, 14, 6);
+      g.restore();
+    }
+    // torso: tapered tee with a little tree on the back, belt and chalk bag
     g.save(); const ang = Math.atan2(sh.y - hip.y, sh.x - hip.x) - Math.PI / 2;
     g.translate((sh.x + hip.x) / 2, (sh.y + hip.y) / 2); g.rotate(ang);
-    const L = Math.max(60, Math.hypot(sh.x - hip.x, sh.y - hip.y));
-    g.fillStyle = col.top; g.strokeStyle = INK; g.lineWidth = 6; roundRect(g, -34, -L / 2 - 14, 68, L + 30, 24); g.fill(); g.stroke();
-    if (!face) { g.strokeStyle = 'rgba(255,255,255,0.35)'; g.lineWidth = 5; g.beginPath(); g.moveTo(-14, L / 2 - 4); g.lineTo(14, L / 2 - 4); g.stroke(); }
-    // chalk bag on the belt
-    g.fillStyle = '#ffd25e'; g.strokeStyle = INK; g.lineWidth = 4; roundRect(g, face ? 20 : -18, -L / 2 - 30, 36, 34, 9); g.fill(); g.stroke();
-    g.fillStyle = '#fff'; g.fillRect(face ? 22 : -16, -L / 2 + 0, 32, 6);
+    const Lt = Math.max(60, Math.hypot(sh.x - hip.x, sh.y - hip.y));
+    g.fillStyle = C(col.top); g.strokeStyle = C(INK); g.lineWidth = 6;
+    g.beginPath(); g.moveTo(-28, -Lt / 2 - 10); g.quadraticCurveTo(-36, Lt / 2, -38, Lt / 2 + 14); g.quadraticCurveTo(0, Lt / 2 + 26, 38, Lt / 2 + 14); g.quadraticCurveTo(36, Lt / 2, 28, -Lt / 2 - 10); g.quadraticCurveTo(0, -Lt / 2 - 18, -28, -Lt / 2 - 10); g.closePath(); g.fill(); g.stroke();
+    if (!shadow) {
+      g.fillStyle = 'rgba(0,0,0,0.12)'; g.beginPath(); g.moveTo(18, -Lt / 2); g.quadraticCurveTo(30, 0, 30, Lt / 2 + 14); g.lineTo(38, Lt / 2 + 14); g.quadraticCurveTo(36, 0, 28, -Lt / 2 - 10); g.fill();
+      if (!face) { g.fillStyle = 'rgba(255,255,255,0.85)'; g.beginPath(); g.moveTo(0, 22); g.lineTo(11, 4); g.lineTo(5, 4); g.lineTo(13, -8); g.lineTo(-13, -8); g.lineTo(-5, 4); g.lineTo(-11, 4); g.closePath(); g.fill(); g.fillRect(-2.5, -14, 5, 6); }
+    }
+    g.fillStyle = C('#2b2733'); g.fillRect(-36, -Lt / 2 - 8, 72, 10);
+    g.fillStyle = C('#ffd25e'); g.strokeStyle = C(INK); g.lineWidth = 4; roundRect(g, face ? 14 : -20, -Lt / 2 - 30, 34, 32, 10); g.fill(); g.stroke();
+    if (!shadow) { g.fillStyle = '#fff'; roundRect(g, face ? 15 : -19, -Lt / 2 - 2, 32, 7, 3); g.fill(); }
     g.restore();
-    limb(shL, hL, 54, 52, 1, col.top, col.skin, 20, 17, hand);
-    limb(shR, hR, 54, 52, -1, col.top, col.skin, 20, 17, hand);
-    // head + beanie
-    const hx = sh.x + (sh.x - hip.x) * 0.25, hy = sh.y + 46;
-    g.fillStyle = col.skin; g.strokeStyle = INK; g.lineWidth = 6; g.beginPath(); g.arc(hx, hy, 32, 0, 7); g.fill(); g.stroke();
-    if (face) {
-      g.fillStyle = INK; g.beginPath(); g.arc(hx - 11, hy - 2, 4, 0, 7); g.arc(hx + 11, hy - 2, 4, 0, 7); g.fill();
-      g.strokeStyle = INK; g.lineWidth = 4; g.beginPath(); g.arc(hx, hy - 10, 9, Math.PI + 0.3, -0.3, false); g.stroke();
-      g.fillStyle = 'rgba(242,106,140,0.6)'; g.beginPath(); g.arc(hx - 19, hy - 10, 6, 0, 7); g.arc(hx + 19, hy - 10, 6, 0, 7); g.fill();
-    } else { g.fillStyle = 'rgba(80,50,30,0.85)'; g.beginPath(); g.arc(hx, hy - 6, 26, Math.PI * 1.05, Math.PI * 1.95, true); g.fill(); }
-    g.fillStyle = col.hat; g.strokeStyle = INK; g.lineWidth = 6;
-    g.beginPath(); g.moveTo(hx - 34, hy + 6); g.quadraticCurveTo(hx - 30, hy + 50, hx, hy + 52); g.quadraticCurveTo(hx + 30, hy + 50, hx + 34, hy + 6); g.closePath(); g.fill(); g.stroke();
-    g.fillStyle = '#fff'; roundRect(g, hx - 37, hy, 74, 16, 8); g.fill(); g.stroke();
-    g.beginPath(); g.arc(hx + 4 + Math.sin(this.time * 3) * 3, hy + 58, 12, 0, 7); g.fill(); g.stroke();
+    // arms: short sleeves, then skin, mitten hands with a thumb
+    for (const [s0, h, dir] of [[shL, hL, 1], [shR, hR, -1]]) {
+      const e = reach(s0, h, BODY.arm * 1.12), j = ik(s0, e, 80, 80, dir);
+      seg(s0, j, e, col.skin, col.skin, 19, 17);
+      // sleeve
+      g.lineCap = 'round'; g.strokeStyle = C(INK); g.lineWidth = 31; g.beginPath(); g.moveTo(s0.x, s0.y); g.lineTo(lerp(s0.x, j.x, 0.45), lerp(s0.y, j.y, 0.45)); g.stroke();
+      g.strokeStyle = C(col.top); g.lineWidth = 24; g.beginPath(); g.moveTo(s0.x, s0.y); g.lineTo(lerp(s0.x, j.x, 0.45), lerp(s0.y, j.y, 0.45)); g.stroke();
+      const a = Math.atan2(e.y - j.y, e.x - j.x);
+      g.save(); g.translate(e.x, e.y); g.rotate(a - Math.PI / 2);
+      g.fillStyle = C(col.skin); g.strokeStyle = C(INK); g.lineWidth = 4;
+      g.beginPath(); g.ellipse(0, 6, 13, 15, 0, 0, 7); g.fill(); g.stroke();
+      g.beginPath(); g.ellipse(dir * 12, -2, 5, 8, dir * 0.6, 0, 7); g.fill(); g.stroke();
+      if (this.chalkHands && !shadow) { g.fillStyle = 'rgba(255,255,255,0.7)'; g.beginPath(); g.ellipse(0, 9, 8, 9, 0, 0, 7); g.fill(); }
+      g.restore();
+    }
+    // head: hair, ears, cuffed beanie with a pompom; looks toward the next move
+    const look = this.lookX || 0;
+    const hx = sh.x + (sh.x - hip.x) * 0.2 + look * 4, hy = sh.y + 48;
+    g.fillStyle = C(col.skin); g.strokeStyle = C(INK); g.lineWidth = 4;
+    g.beginPath(); g.ellipse(hx - 31, hy + 2, 7, 9, 0, 0, 7); g.fill(); g.stroke(); g.beginPath(); g.ellipse(hx + 31, hy + 2, 7, 9, 0, 0, 7); g.fill(); g.stroke();
+    g.lineWidth = 6; g.beginPath(); g.arc(hx, hy, 31, 0, 7); g.fill(); g.stroke();
+    if (face && !shadow) {
+      g.fillStyle = '#5a3a2a'; g.beginPath(); g.arc(hx, hy + 6, 29, 0.15, Math.PI - 0.15); g.fill();
+      g.fillStyle = INK; g.beginPath(); g.ellipse(hx - 11, hy - 3, 3.8, 5, 0, 0, 7); g.ellipse(hx + 11, hy - 3, 3.8, 5, 0, 0, 7); g.fill();
+      g.strokeStyle = INK; g.lineWidth = 4; g.beginPath(); g.arc(hx, hy - 9, 10, Math.PI + 0.35, -0.35); g.stroke();
+      g.fillStyle = 'rgba(242,106,140,0.6)'; g.beginPath(); g.arc(hx - 20, hy - 11, 6, 0, 7); g.arc(hx + 20, hy - 11, 6, 0, 7); g.fill();
+    } else if (!shadow) {
+      g.fillStyle = '#5a3a2a'; g.beginPath(); g.arc(hx, hy + 2, 28, Math.PI * 1.08, Math.PI * 1.92, true); g.lineTo(hx + 26, hy + 10); g.lineTo(hx - 26, hy + 10); g.closePath(); g.fill();
+      g.strokeStyle = 'rgba(0,0,0,0.25)'; g.lineWidth = 3; g.beginPath(); g.moveTo(hx - 10, hy - 18); g.quadraticCurveTo(hx - 4, hy - 4, hx - 8, hy + 8); g.moveTo(hx + 8, hy - 20); g.quadraticCurveTo(hx + 12, hy - 6, hx + 6, hy + 8); g.stroke();
+    }
+    g.fillStyle = C(col.hat); g.strokeStyle = C(INK); g.lineWidth = 6;
+    g.beginPath(); g.moveTo(hx - 33, hy + 12); g.quadraticCurveTo(hx - 30, hy + 54, hx + 2, hy + 56); g.quadraticCurveTo(hx + 32, hy + 52, hx + 33, hy + 12); g.closePath(); g.fill(); g.stroke();
+    if (!shadow) { g.strokeStyle = 'rgba(0,0,0,0.18)'; g.lineWidth = 3; for (let i = -2; i <= 2; i++) { g.beginPath(); g.moveTo(hx + i * 11, hy + 28); g.lineTo(hx + i * 9, hy + 50); g.stroke(); } }
+    g.fillStyle = C('#fff'); g.strokeStyle = C(INK); g.lineWidth = 5; roundRect(g, hx - 36, hy + 6, 72, 20, 9); g.fill(); g.stroke();
+    if (!shadow) { g.strokeStyle = 'rgba(0,0,0,0.15)'; g.lineWidth = 2.5; for (let i = -30; i <= 30; i += 8) { g.beginPath(); g.moveTo(hx + i, hy + 9); g.lineTo(hx + i, hy + 23); g.stroke(); } }
+    g.fillStyle = C('#fff'); g.lineWidth = 5; g.beginPath(); g.arc(hx + 4 + Math.sin(t * 3) * 3, hy + 62, 13, 0, 7); g.fill(); g.stroke();
+    if (shadow) g.restore();
   }
   drawParts(g, screen) {
     for (const p of this.parts) {
@@ -565,34 +581,46 @@ export class ClimbScene {
   drawTags(g) {
     const s = this.s;
     for (const t of this.tags) {
-      const age = this.time - t.t0, big = t.big && age < 3.2;
-      if (!big) t.big = false;
-      const k = big ? back(clamp01(age / 0.35), 1.4) * (age > 2.9 ? 1 - (age - 2.9) / 0.3 : 1) : 0;
-      const hx = this.sx(t.h.x), hy = this.sy(t.h.y);
-      // small heart badge stays on the hold
-      g.fillStyle = '#fff'; g.strokeStyle = INK; g.lineWidth = 3 * s;
-      g.beginPath(); g.arc(hx + 30 * s, hy - 30 * s, 13 * s, 0, 7); g.fill(); g.stroke();
-      g.fillStyle = '#e8433a'; g.font = `${16 * s}px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('♥', hx + 30 * s, hy - 29 * s);
+      const age = this.time - t.t0;
+      const k = age < 3.4 ? back(clamp01(age / 0.35), 1.4) * (age > 3.1 ? 1 - (age - 3.1) / 0.3 : 1) : 0;
       if (k <= 0.01) continue;
-      const side = t.h.x < 0 ? 1 : -1, w = 330 * s * k, fs = 24 * s;
-      g.save(); g.translate(hx + side * (60 * s + w / 2), hy - 40 * s); g.rotate(side * 0.03); g.scale(k, k);
+      const n = t.n, hx = this.sx(n.x), hy = this.sy(n.y + 30);
+      const side = -n.side, fs = 24 * s;
+      g.save(); g.translate(clamp(hx + side * 200 * s, 175 * s, this.W - 175 * s), hy); g.rotate(side * 0.03); g.scale(k, k);
       g.font = `600 ${fs}px ${FONT}`;
-      const lines = wrap(g, t.text, 290 * s), h = lines.length * fs * 1.25 + 36 * s;
+      const lines = wrap(g, n.text, 290 * s), h = lines.length * fs * 1.25 + 40 * s;
       g.fillStyle = '#fffdf6'; g.strokeStyle = INK; g.lineWidth = 4 * s; roundRect(g, -165 * s, -h / 2, 330 * s, h, 14 * s); g.fill(); g.stroke();
-      g.fillStyle = 'rgba(255,95,162,0.75)'; g.save(); g.rotate(-0.08); g.fillRect(-40 * s, -h / 2 - 12 * s, 80 * s, 22 * s); g.restore();
+      g.fillStyle = n.col; g.save(); g.rotate(-0.08); g.fillRect(-40 * s, -h / 2 - 12 * s, 80 * s, 22 * s); g.restore();
       g.fillStyle = INK; g.textAlign = 'center'; g.textBaseline = 'middle';
       lines.forEach((l, i) => g.fillText(l, 0, (i - (lines.length - 1) / 2) * fs * 1.25 + 4 * s));
       g.restore();
     }
   }
+  drawRouteTags(g) {
+    // the three route cards on the trunk / crash pad
+    const s = this.s, y = this.sy(-6);
+    if (y > this.H + 200 * s) return;
+    ROUTES.forEach((R, i) => {
+      const st = this.startHolds(R.id), x = this.sx((st[0].x + st[1].x) / 2), w = 190 * s, h = 92 * s;
+      const chosen = this.route === R.id, dim = this.route && !chosen;
+      g.save(); g.translate(x, y + (i % 2 ? 6 : -4) * s); g.rotate((i - 1) * 0.04); g.globalAlpha = dim ? 0.5 : 1;
+      g.fillStyle = '#fffdf6'; g.strokeStyle = INK; g.lineWidth = 3.5 * s; roundRect(g, -w / 2, -h / 2, w, h, 10 * s); g.fill(); g.stroke();
+      g.fillStyle = R.col; roundRect(g, -w / 2, -h / 2, w, 24 * s, 10 * s); g.fill(); g.fillRect(-w / 2, -h / 2 + 12 * s, w, 12 * s);
+      g.fillStyle = '#fff'; g.font = `800 ${14 * s}px ${FONT}`; g.textAlign = 'left'; g.textBaseline = 'middle'; g.fillText(chosen ? 'YOUR ROUTE' : 'ROUTE', -w / 2 + 10 * s, -h / 2 + 12 * s);
+      g.textAlign = 'right'; g.fillText(R.grade, w / 2 - 10 * s, -h / 2 + 12 * s);
+      g.fillStyle = INK; g.font = `${21 * s}px ${MARKER}`; fitLine(g, this.routeName(R.id), -w / 2 + 10 * s, 6 * s, w - 20 * s);
+      g.font = `${13 * s}px ${FONT}`; g.fillStyle = '#5b5866'; fitLine(g, `Set by ${this.card?.from || 'a friend'}`, -w / 2 + 10 * s, 30 * s, w - 20 * s);
+      g.restore();
+    });
+  }
   drawSay(g) {
     const q = this.say; if (!q) return;
     const age = this.time - q.t0; if (age > q.dur + 0.3) { this.say = null; return; }
     const k = age < 0.25 ? back(age / 0.25, 1.6) : age > q.dur ? 1 - (age - q.dur) / 0.3 : 1;
-    const s = this.s, c = this.c;
-    const x = this.sx(c.sh.x + (this.facing ? 0 : 0)), y = this.sy(c.sh.y + 150);
-    g.save(); g.translate(x, y); g.scale(k, k); g.rotate(-0.04);
-    g.font = `${30 * s}px ${MARKER}`; const w = g.measureText(q.text).width + 40 * s, h = 54 * s;
+    const s = this.s, b = this.body;
+    const x = clamp(this.sx(b.sh.x), 160 * s, this.W - 160 * s), y = this.sy(b.sh.y + 150);
+    g.save(); g.translate(x, y); g.scale(k, k); g.rotate(-0.03);
+    g.font = `${26 * s}px ${MARKER}`; const w = g.measureText(q.text).width + 40 * s, h = 50 * s;
     g.fillStyle = '#ffd25e'; g.strokeStyle = INK; g.lineWidth = 4 * s; roundRect(g, -w / 2, -h / 2, w, h, 16 * s); g.fill(); g.stroke();
     g.beginPath(); g.moveTo(-10 * s, h / 2 - 2 * s); g.lineTo(0, h / 2 + 16 * s); g.lineTo(12 * s, h / 2 - 2 * s); g.fill(); g.stroke();
     g.fillRect(-12 * s, h / 2 - 8 * s, 26 * s, 8 * s);
@@ -600,22 +628,26 @@ export class ClimbScene {
     g.restore();
   }
   drawHint(g) {
-    if (this.auto || this.busy) return;
-    let target = null, label = '';
-    if (this.stage === 'bag') { target = { sx: this.W / 2, sy: this.H * 0.5 }; label = ''; }
-    else if (this.stage === 'climb') {
-      const h = this.next === 0 ? null : this.targetHold();
-      const p = h || { x: 0, y: 330 };
-      target = { sx: this.sx(p.x), sy: this.sy(p.y) };
-      label = this.next === 0 ? 'Tap the start holds' : h.dyno ? 'Hold to charge, let go to jump!' : h.kind === 'star' ? 'Grab the star!' : this.next <= 2 ? 'Tap the glowing hold' : '';
-    }
-    if (!target || this.time < this.hintAt - (this.stage === 'climb' && this.next <= 2 ? 99 : 0)) return;
-    const s = this.s, a = (this.time * 1.4) % 1, bob = Math.sin(a * Math.PI) * 14 * s;
-    drawPointer(g, target.sx + 18 * s, target.sy + 22 * s + bob, s);
+    if (this.auto || this.busy || this.drag || this.stage === 'play') return;
+    const s = this.s;
+    if (this.stage === 'bag') { const a = (this.time * 1.4) % 1; drawPointer(g, this.W / 2 + 18 * s, this.H * 0.5 + 22 * s + Math.sin(a * Math.PI) * 14 * s, Math.min(this.W / 720, this.H / 980)); return; }
+    const wait = this.standing ? 1.2 : 4.5;
+    if (this.idle < wait) return;
+    const sg = this.suggestion(); if (!sg) return;
+    this.lookX = Math.sign(sg.hold.x - this.body.sh.x);
+    const a = this.D[sg.limb], b = sg.hold, ph = ((this.idle - wait) % 2.2) / 2.2;
+    const k = eio(clamp01((ph - 0.15) / 0.6));
+    const p = { x: lerp(a.x, b.x, k), y: lerp(a.y, b.y, k) };
+    // ghost limb line + target ring
+    g.save(); g.setLineDash([10 * s, 8 * s]); g.strokeStyle = 'rgba(255,255,255,0.9)'; g.lineWidth = 4 * s;
+    g.beginPath(); g.moveTo(this.sx(a.x), this.sy(a.y)); g.lineTo(this.sx(b.x), this.sy(b.y)); g.stroke(); g.restore();
+    g.strokeStyle = 'rgba(255,255,255,0.95)'; g.lineWidth = 5 * s; g.beginPath(); g.arc(this.sx(b.x), this.sy(b.y), (b.size + 16) * s, 0, 7); g.stroke();
+    drawPointer(g, this.sx(p.x) + 14 * s, this.sy(p.y) + 18 * s, s, ph > 0.12 && ph < 0.8 ? 1 : 0);
+    const label = this.standing ? 'Drag a hand onto a START hold' : this.highest < 700 ? `Drag a hand to a ${COL_NAME[this.route]} hold — or just tap it` : '';
     if (label) {
-      g.font = `600 ${22 * s}px ${FONT}`; const w = g.measureText(label).width + 30 * s;
-      g.fillStyle = 'rgba(35,32,43,0.85)'; roundRect(g, target.sx - w / 2, target.sy + 90 * s, w, 40 * s, 20 * s); g.fill();
-      g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(label, target.sx, target.sy + 111 * s);
+      g.font = `600 ${21 * s}px ${FONT}`; const w = g.measureText(label).width + 30 * s, x = clamp(this.sx(b.x), w / 2 + 8 * s, this.W - w / 2 - 8 * s), y = this.sy(b.y) - 80 * s;
+      g.fillStyle = 'rgba(35,32,43,0.88)'; roundRect(g, x - w / 2, y - 20 * s, w, 40 * s, 20 * s); g.fill();
+      g.fillStyle = '#fff'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(label, x, y + 1);
     }
   }
   drawBag(g) {
@@ -663,7 +695,7 @@ export class ClimbScene {
   drawBanner(g) {
     if (this.bannerHidden) return;
     const W = this.W, H = this.H, k = this.banner, s = Math.min(W / 720, H / 980);
-    const w = Math.min(W * 0.88, 640 * s), card = this.card;
+    const w = Math.min(W * 0.9, 640 * s), card = this.card;
     g.save(); g.font = `600 ${22 * s}px ${FONT}`;
     const lines = wrap(g, card.msg || 'Merry Christmas!', w - 60 * s);
     const h = 170 * s + lines.length * 30 * s;
@@ -678,12 +710,13 @@ export class ClimbScene {
     lines.forEach((l, i) => g.fillText(l, W / 2, y + 96 * s + i * 30 * s));
     g.font = `${24 * s}px ${MARKER}`; g.fillStyle = '#7a4fd6'; g.textAlign = 'right';
     if (card.from) g.fillText(`— ${card.from}`, x + w - 26 * s, y + h - 30 * s);
-    g.textAlign = 'left'; g.font = `700 ${15 * s}px ${FONT}`; g.fillStyle = '#ff5fa2'; g.fillText(`${card.route} · ${card.grade} · SENT ✓`, x + 26 * s, y + h - 30 * s);
+    const R = ROUTES.find(r => r.id === this.route) || ROUTES[0];
+    g.textAlign = 'left'; g.font = `700 ${15 * s}px ${FONT}`; g.fillStyle = R.col; fitLine(g, `${this.routeName(R.id)} · ${R.grade} · SENT ✓`, x + 26 * s, y + h - 30 * s, w * 0.55);
     g.restore();
   }
   drawGhost(g) {
     const gh = this.ghost; if (!gh || !gh.on || !this.auto) return;
-    drawPointer(g, gh.x * this.W, gh.y * this.H, Math.min(this.W / 900, this.H / 900) * 1.1, gh.press);
+    drawPointer(g, gh.x * this.W, gh.y * this.H, Math.min(this.W / 720, this.H / 980) * 1.1, gh.press);
   }
 }
 
@@ -699,7 +732,7 @@ function roundRect(g, x, y, w, h, r) { r = Math.min(r, Math.abs(w) / 2, Math.abs
 function starPath(g, x, y, R, r, n) { g.beginPath(); for (let i = 0; i < n * 2; i++) { const a = Math.PI / 2 + i * Math.PI / n, rr = i % 2 ? r : R; g.lineTo(x + Math.cos(a) * rr, y + Math.sin(a) * rr); } g.closePath(); }
 function wrap(g, text, maxW) { const out = []; let line = ''; for (const w of String(text).split(/\s+/)) { const t = line ? line + ' ' + w : w; if (g.measureText(t).width > maxW && line) { out.push(line); line = w; } else line = t; } if (line) out.push(line); return out.slice(0, 5); }
 function fitLine(g, text, x, y, maxW, align = 'left') { const m = /(\d+)px/.exec(g.font); let size = m ? +m[1] : 20; while (g.measureText(text).width > maxW && size > 9) { size -= 1; g.font = g.font.replace(/\d+(\.\d+)?px/, size + 'px'); } g.textAlign = align; g.fillText(text, x, y); }
-function drawHold(g, h, k) {
+function drawHold(g, h) {
   g.save(); g.translate(h.x, h.y); g.rotate(h.rot || 0); const s = h.size || 24;
   g.fillStyle = h.col; g.strokeStyle = INK; g.lineWidth = 4;
   g.beginPath();
@@ -707,6 +740,7 @@ function drawHold(g, h, k) {
   else if (h.kind === 'crimp') { g.ellipse(0, 0, s, s * 0.38, 0, 0, 7); }
   else if (h.kind === 'sloper') { g.arc(0, 0, s * 0.9, 0, 7); }
   else if (h.kind === 'pinch') { g.moveTo(-s * 0.4, -s); g.quadraticCurveTo(s * 0.7, -s * 0.2, -s * 0.4, s); g.quadraticCurveTo(-s * 0.9, 0, -s * 0.4, -s); }
+  else if (h.kind === 'foot') { g.ellipse(0, 0, s * 0.9, s * 0.55, 0, 0, 7); }
   else { g.ellipse(0, 0, s * 0.75, s * 0.6, 0, 0, 7); }
   g.fill(); g.stroke();
   if (h.kind === 'pocket') { g.fillStyle = 'rgba(0,0,0,0.35)'; g.beginPath(); g.ellipse(0, 0, s * 0.35, s * 0.25, 0, 0, 7); g.fill(); }
